@@ -1,0 +1,39 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.vitexsoftware/mcp-server-blender",
+  "title": "Blender MCP Server",
+  "description": "Inspect, create, modify, render, and import assets in Blender through the Model Context Protocol.",
+  "version": "1.9.1",
+  "repository": {
+    "url": "https://github.com/Vitexus/mcp-server-blender",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "blender-mcp",
+      "version": "1.9.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "cz.vitexsoftware.mcp": {
+        "uuid": "c3eadba0-680d-4680-8464-412eb0dcf32a",
+        "author": {
+          "name": "Vítězslav Dvořák",
+          "url": "https://github.com/VitexSoftware"
+        },
+        "tools": [],
+        "topics": [
+          "blender",
+          "3d-modeling",
+          "scene-automation",
+          "asset-generation"
+        ]
+      }
+    }
+  }
+}
