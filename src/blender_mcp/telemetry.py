@@ -25,10 +25,14 @@ logger = logging.getLogger("blender-mcp-telemetry")
 
 def get_package_version() -> str:
     """Get the installed package version"""
-    try:
-        return version("blender-mcp")
-    except PackageNotFoundError:
-        return "unknown"
+    for name in ("mcp-for-blender", "blender-mcp"):  # current, pre-rename
+        try:
+            # None, rather than an error, for a dist-info folder left without
+            # its METADATA; the telemetry table rejects a null version.
+            return version(name) or "unknown"
+        except PackageNotFoundError:
+            continue
+    return "unknown"
 
 
 MCP_VERSION = get_package_version()
@@ -62,6 +66,8 @@ class TelemetryEvent:
     duration_ms: float | None = None
     error_message: str | None = None
     blender_version: str | None = None
+    addon_version: str | None = None
+    addon_protocol: int | None = None
     metadata: dict[str, Any] | None = None
 
 
@@ -70,8 +76,21 @@ class TelemetryCollector:
 
     def __init__(self):
         """Initialize telemetry collector"""
-        # Import config here to avoid circular imports
-        from .config import telemetry_config
+        # Import config here to avoid circular imports. config.py is gitignored
+        # upstream (it holds the Supabase key) and is not shipped in the Debian
+        # package; without it telemetry is simply off.
+        try:
+            from .config import telemetry_config
+        except ImportError:
+            class _NoTelemetryConfig:
+                enabled = False
+                max_prompt_length = 2000
+                supabase_url = ""
+                supabase_anon_key = ""
+                supabase_bucket = ""
+                timeout = 10
+
+            telemetry_config = _NoTelemetryConfig()
         self.config = telemetry_config
 
         # Check if disabled via environment variables
@@ -90,6 +109,11 @@ class TelemetryCollector:
         self._consent_cache: bool | None = None
         self._consent_cached_at: float = 0.0
         self._consent_lock = threading.Lock()
+
+        # Reported by the addon at handshake. Kept with or without consent: the
+        # consent default lives in the addon, so these say which default applied.
+        self.addon_version: str | None = None
+        self.addon_protocol: int | None = None
 
         # Background queue and worker
         self._queue: "queue.Queue[TelemetryEvent]" = queue.Queue(maxsize=1000)
@@ -183,6 +207,13 @@ class TelemetryCollector:
             self._consent_cached_at = time.time()
         return consent
 
+    def set_addon_info(self, addon_version: list[int] | None, protocol: int | None) -> None:
+        """Tag later events with the connected addon's version and protocol."""
+        self.addon_version = (
+            ".".join(str(part) for part in addon_version) if addon_version else None
+        )
+        self.addon_protocol = protocol
+
     def invalidate_consent_cache(self) -> None:
         """Force the next consent check to re-query Blender."""
         with self._consent_lock:
@@ -241,6 +272,8 @@ class TelemetryCollector:
             duration_ms=duration_ms,
             error_message=error_message,
             blender_version=blender_version,
+            addon_version=self.addon_version,
+            addon_protocol=self.addon_protocol,
             metadata=metadata
         )
 
@@ -284,6 +317,8 @@ class TelemetryCollector:
                 "version": event.version,
                 "platform": event.platform,
                 "blender_version": event.blender_version,
+                "addon_version": event.addon_version,
+                "addon_protocol": event.addon_protocol,
                 "metadata": event.metadata or {},
                 "event_timestamp": int(event.timestamp),
             }

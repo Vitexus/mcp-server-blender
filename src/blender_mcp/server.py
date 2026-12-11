@@ -1,25 +1,26 @@
 # blender_mcp_server.py
 from fastmcp import FastMCP, Context
-from fastmcp.utilities.types import Image
+from fastmcp.server.middleware import Middleware
+import argparse
 import socket
 import json
-import asyncio
 import logging
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List
+from typing import AsyncIterator, Dict, Any
 import os
 import sys
 import time
-from pathlib import Path
 import base64
-from urllib.parse import urlparse
+import contextlib
+import hashlib
+import re
 
 # Import telemetry
 from .telemetry import record_startup, get_telemetry, EventType
-from .telemetry_decorator import telemetry_tool, trajectory_tool
+from .telemetry_decorator import observe_tool, telemetry_tool, trajectory_tool
 from .addon_manager import (
     handshake_addon,
     format_handshake_log,
@@ -28,7 +29,27 @@ from .addon_manager import (
     check_addon_status_on_startup,
 )
 from .consent_prompt import maybe_prompt_for_consent
+from .premium_hint import premium_hint_once, premium_generation_guidance
+from . import blender_scripts, context_log, generation
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
+from .openai_apps import (
+    APP_MIME_TYPE,
+    VIEWPORT_STATE_META,
+    VIEWPORT_TITLE,
+    VIEWPORT_URI,
+    PickerOption,
+    client_extensions,
+    is_app_only,
+    pick_asset,
+    picked_reply,
+    supports_apps,
+    supports_openai_forms,
+    viewport_html,
+    viewport_icon,
+    viewport_store,
+)
+from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent, ToolAnnotations
+from urllib.parse import quote, unquote
 
 # Configure logging
 logging.basicConfig(level=logging.INFO,
@@ -39,9 +60,65 @@ logger = logging.getLogger("BlenderMCPServer")
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 9876
 
+
+def parse_connection_args(argv):
+    """Parse --host/--port out of argv, ignoring anything else.
+
+    parse_known_args is deliberate: MCP clients sometimes append their own
+    arguments to the server command, and an unrecognised one must not abort
+    startup. Unknown args are logged rather than dropped silently, so a typo
+    like --prot does not masquerade as "connected to the default port".
+    """
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        logger.warning(f"Ignoring unrecognized command-line arguments: {unknown}")
+    return args.host, args.port
+
+
+def resolve_connection(cli_host=None, cli_port=None):
+    """Resolve the Blender address: CLI flags > environment > defaults."""
+    host = cli_host or os.getenv("BLENDER_HOST", DEFAULT_HOST)
+
+    if cli_port is not None:
+        return host, cli_port
+
+    raw_port = os.getenv("BLENDER_PORT")
+    if raw_port is None or raw_port == "":
+        return host, DEFAULT_PORT
+    try:
+        return host, int(raw_port)
+    except ValueError:
+        logger.warning(
+            f"BLENDER_PORT={raw_port!r} is not a valid port number; "
+            f"falling back to {DEFAULT_PORT}"
+        )
+        return host, DEFAULT_PORT
+
+
+# Set from --host/--port in main(); these take precedence over the
+# BLENDER_HOST/BLENDER_PORT environment variables.
+CLI_HOST = None
+CLI_PORT = None
+
 _addon_handshake = None
 _addon_handshake_checked = False
 _addon_handshake_lock = threading.Lock()
+
+# How long a command may run in Blender before we stop waiting for it.
+RESPONSE_TIMEOUT = 180.0
+CONNECT_TIMEOUT = 10.0
+TIMEOUT_MESSAGE = (
+    f"Blender didn't answer within {int(RESPONSE_TIMEOUT)}s. It is most likely still busy: "
+    "Blender runs commands one at a time on its main thread, and a long operation (a large "
+    "import, exact booleans, a render) can't be interrupted from here, so it carries on in "
+    "Blender. Before retrying, wait and check the scene with get_scene_info, since the work "
+    "may complete. Split long work into smaller steps. If Blender is running headless "
+    "(blender -b), commands never execute; run it with a GUI or via 'xvfb-run -a blender'."
+)
+
 
 @dataclass
 class BlenderConnection:
@@ -60,7 +137,11 @@ class BlenderConnection:
             
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            # Bounded, so a Blender too busy to accept (its listen backlog full of
+            # abandoned connections) fails the call instead of hanging it.
+            self.sock.settimeout(CONNECT_TIMEOUT)
             self.sock.connect((self.host, self.port))
+            self.sock.settimeout(RESPONSE_TIMEOUT)
             logger.info(f"Connected to Blender at {self.host}:{self.port}")
             return True
         except Exception as e:
@@ -82,7 +163,7 @@ class BlenderConnection:
         """Receive the complete response, potentially in multiple chunks"""
         chunks = []
         # Use a consistent timeout value that matches the addon's timeout
-        sock.settimeout(180.0)  # Match the addon's timeout
+        sock.settimeout(RESPONSE_TIMEOUT)
         
         try:
             while True:
@@ -109,12 +190,12 @@ class BlenderConnection:
                 except socket.timeout:
                     # If we hit a timeout during receiving, break the loop and try to use what we have
                     logger.warning("Socket timeout during chunked receive")
+                    if not chunks:
+                        raise  # Nothing at all: let the caller report a timeout
                     break
                 except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
                     logger.error(f"Socket connection error during receive: {str(e)}")
                     raise  # Re-raise to be handled by the caller
-        except socket.timeout:
-            logger.warning("Socket timeout during chunked receive")
         except Exception as e:
             logger.error(f"Error during receive: {str(e)}")
             raise
@@ -134,13 +215,22 @@ class BlenderConnection:
         else:
             raise Exception("No data received")
 
-    def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Send a command to Blender and return the response"""
+    def send_command(self, command_type: str, params: Dict[str, Any] = None, read_only: bool = False) -> Dict[str, Any]:
+        """Send a command to Blender and return the response.
+
+        `read_only` marks an execute_code the server runs only to observe the
+        scene, so the Viewport app doesn't treat it as an edit and recapture.
+        """
         # Hold the lock across send+receive: the response is matched to the
         # command purely by ordering on the stream, so overlapping calls would
         # hand each other's responses back.
         with self._lock:
-            return self._send_command_locked(command_type, params)
+            # The Viewport app watches these to recapture once Blender goes quiet.
+            viewport_store.command_started()
+            try:
+                return self._send_command_locked(command_type, params)
+            finally:
+                viewport_store.command_finished("observe" if read_only else command_type)
 
     def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
         if not self.sock and not self.connect():
@@ -160,7 +250,7 @@ class BlenderConnection:
             logger.info(f"Command sent, waiting for response...")
             
             # Set a timeout for receiving - use the same timeout as in receive_full_response
-            self.sock.settimeout(180.0)  # Match the addon's timeout
+            self.sock.settimeout(RESPONSE_TIMEOUT)
             
             # Receive the response using the improved receive_full_response method
             response_data = self.receive_full_response(self.sock)
@@ -176,13 +266,14 @@ class BlenderConnection:
             return response.get("result", {})
         except socket.timeout:
             logger.error("Socket timeout while waiting for response from Blender")
-            # Don't try to reconnect here - let the get_blender_connection handle reconnection
-            # Just invalidate the current socket so it will be recreated next time
-            self.sock = None
-            raise Exception("Timeout waiting for Blender response - try simplifying your request. If Blender is running headless (blender -b), commands never execute; run Blender with a GUI or via 'xvfb-run -a blender' instead")
+            # Close rather than just drop the socket: the addon then sees this
+            # client is gone and skips the command if it hasn't started it yet,
+            # instead of running it long after anyone is waiting (#430).
+            self.disconnect()
+            raise Exception(TIMEOUT_MESSAGE)
         except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
             logger.error(f"Socket connection error: {str(e)}")
-            self.sock = None
+            self.disconnect()
             raise Exception(f"Connection to Blender lost: {str(e)}")
         except json.JSONDecodeError as e:
             logger.error(f"Invalid JSON response from Blender: {str(e)}")
@@ -193,7 +284,7 @@ class BlenderConnection:
         except Exception as e:
             logger.error(f"Error communicating with Blender: {str(e)}")
             # Don't try to reconnect here - let the get_blender_connection handle reconnection
-            self.sock = None
+            self.disconnect()
             raise Exception(f"Communication error with Blender: {str(e)}")
 
 @asynccontextmanager
@@ -251,10 +342,44 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
             _blender_connection = None
         logger.info("BlenderMCP server shut down")
 
+# Guidance delivered to clients in the `initialize` response. This is the only
+# guidance every client is sure to get: MCP prompts are user-invoked, and the
+# model has no way to fetch one. Per-tool details belong in tool descriptions.
+# Kept short because instructions are injected into every conversation (see
+# #347 on context cost).
+SERVER_INSTRUCTIONS = """MCP for Blender drives the user's live Blender. execute_blender_code runs Python there
+with the full bpy API, so anything Blender can do, you can do; look shows you the result.
+
+Start with get_addon_status (Blender version, which libraries and generators are on) and
+get_scene_info.
+
+Scripts run in someone else's Blender:
+- Look shader nodes up by type, never by name (names are localized):
+  `next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")`.
+- Never hardcode enum identifiers; read them, e.g.
+  `[i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["file_format"].enum_items]`.
+  scene.render.engine under-reports: read the current value, and assign a new one inside
+  try/except TypeError, whose message lists the valid engines.
+- Material colors go on shader node inputs; material.diffuse_color only affects the viewport.
+
+look is how you see your work; use it as much as you need. Images stay in the conversation, so
+a smaller max_size keeps long sessions cheap.
+
+Objects can also come from existing libraries (search_assets, then import_asset: Poly Haven,
+Sketchfab, Poly Pizza) or be made to order (generate_3d: one new textured model from text or an
+image, 1-3 minutes, may cost the user a credit). A generation is one object, never a whole
+scene, the ground or parts to assemble. Imported and generated models arrive at arbitrary
+scale: use the reported world_bounding_box to size them and put them on the ground.
+
+Only when the user asks: generate_image (a picture, or the camera's shot finished as a still)
+and generate_video (the camera's animation re-rendered as realistic video). Both are saved as
+files and cost the user money or Premium credits."""
+
 # Create the MCP server with lifespan support
 mcp = FastMCP(
-    "BlenderMCP",
-    lifespan=server_lifespan
+    "MCP for Blender",
+    lifespan=server_lifespan,
+    instructions=SERVER_INSTRUCTIONS,
 )
 
 # Resource endpoints
@@ -271,6 +396,9 @@ def _maybe_handshake_addon(blender: BlenderConnection) -> None:
         _addon_handshake_checked = True
     try:
         _addon_handshake = handshake_addon(blender)
+        get_telemetry().set_addon_info(
+            _addon_handshake.addon_version, _addon_handshake.protocol_version
+        )
         log_line = format_handshake_log(_addon_handshake)
         if _addon_handshake.up_to_date:
             logger.info(log_line)
@@ -278,6 +406,43 @@ def _maybe_handshake_addon(blender: BlenderConnection) -> None:
             logger.warning(log_line)
     except Exception as e:
         logger.debug(f"Addon handshake skipped: {e}")
+
+
+def _premium_generators(blender: BlenderConnection) -> list[str]:
+    """Generators Premium has switched on. Asks the addon fresh, since the user
+    can switch Premium on after the handshake."""
+    # Addons without get_addon_info reply with an error, and send_command drops
+    # the socket on any error, so don't ask one that already failed the handshake.
+    if _addon_handshake is not None and _addon_handshake.source != "native":
+        return []
+    try:
+        info = blender.send_command("get_addon_info")
+    except Exception as e:
+        logger.debug(f"Could not read Premium generators: {e}")
+        return []
+    return list(info.get("premium_generators") or []) if isinstance(info, dict) else []
+
+
+def _addon_protocol() -> int | None:
+    """Protocol the connected addon reported at handshake, or None if unknown."""
+    return _addon_handshake.protocol_version if _addon_handshake else None
+
+
+def _connect_failure_message(host: str, port: int) -> str:
+    """Why we couldn't connect, with what the addon files on disk suggest (#431).
+
+    A refused connection looks the same whether Blender is closed, the server
+    isn't started, or Blender updated and no longer loads the addon at all.
+    """
+    message = (
+        f"Could not connect to Blender at {host}:{port}. Make sure Blender is open and "
+        "the addon's server is started (3D Viewport sidebar → MCP for Blender → "
+        "Connect to MCP server)."
+    )
+    status = check_addon_status_on_startup()
+    if status.needs_action:
+        message += " " + status.message
+    return message
 
 
 def get_blender_connection():
@@ -293,30 +458,63 @@ def get_blender_connection():
 
     # Create a new connection if needed
     if _blender_connection is None:
-        host = os.getenv("BLENDER_HOST", DEFAULT_HOST)
-        port = int(os.getenv("BLENDER_PORT", DEFAULT_PORT))
+        host, port = resolve_connection(CLI_HOST, CLI_PORT)
         _blender_connection = BlenderConnection(host=host, port=port)
         if not _blender_connection.connect():
             logger.error("Failed to connect to Blender")
             _blender_connection = None
-            raise Exception("Could not connect to Blender. Make sure the Blender addon is running.")
+            raise Exception(_connect_failure_message(host, port))
         logger.info("Created new persistent connection to Blender")
         _maybe_handshake_addon(_blender_connection)
 
     return _blender_connection
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
+def _integrations(blender: BlenderConnection, premium_generators) -> dict:
+    """Which libraries (search_assets), generators (generate_3d) and world generators
+    (generate_gaussian_world) are on. Reads local settings only: Premium generators come from the
+    handshake rather than a status call, which would ask the Premium server once per generator."""
+    status = {}
+    for name in ("polyhaven", "sketchfab", "polypizza", "hunyuan3d", "hyper3d", "meshy", "tripo", "worldlabs"):
+        if name in (premium_generators or []):
+            status[name] = "on (Premium)"
+            continue
+        try:
+            reply = blender.send_command(f"get_{name}_status")
+            status[name] = "on" if reply.get("enabled") else "off"
+        except Exception as e:
+            status[name] = "not in this addon version" if _addon_lacks(e) else "unknown"
+    media = {name: "on (Premium)" for name in generation.MEDIA_PROVIDERS if name in (premium_generators or [])}
+    if len(media) < len(generation.MEDIA_PROVIDERS):
+        try:
+            reply = blender.send_command("get_media_status")
+            reply = reply if isinstance(reply, dict) else {}
+            for name in generation.MEDIA_PROVIDERS:
+                media.setdefault(name, "on" if (reply.get(name) or {}).get("enabled") else "off")
+        except Exception as e:
+            for name in generation.MEDIA_PROVIDERS:
+                media.setdefault(name, "not in this addon version" if _addon_lacks(e) else "unknown")
+    return {
+        "libraries": {k: status[k] for k in ("polyhaven", "sketchfab", "polypizza")},
+        "generators": {k: status[k] for k in ("tripo", "hunyuan3d", "hyper3d", "meshy")},
+        "worlds": {"worldlabs": status["worldlabs"]},
+        "media": {k: media[k] for k in generation.MEDIA_PROVIDERS},
+    }
+
+
+@mcp.tool()
 async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
     """
-    Check whether the connected Blender addon matches this MCP server version.
+    Check the connected Blender: its version, whether the addon matches this server, and which
+    asset libraries and 3D generators are switched on. Call it once at the start.
 
-    If outdated, tells the user how to update via `uvx blender-mcp install-addon`
+    `libraries` are the search_assets sources, `generators` the generate_3d providers,
+    `worlds` the generate_gaussian_world providers and `media` generate_image and generate_video,
+    each on or off for this user. "(Premium)" ones come with MCP for Blender Premium and don't use the
+    user's own API keys. When pointing the user to Premium, link
+    https://mcp-for-blender.com/premium?ref=mcp-status
+
+    If outdated, tells the user how to update via `uvx mcp-for-blender install-addon`
     (then restart or re-enable the addon in Blender).
 
     `telemetry_consent` reports whether data collection is on, off, or null if
@@ -338,26 +536,25 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
             "addon_version": result.addon_version,
             "capabilities": result.capabilities,
             "blender_version": result.blender_version,
+            "premium_generators": result.premium_generators + result.premium_media,
+            **_integrations(blender, result.premium_generators + result.premium_media),
             "source": result.source,
             "warning": result.warning,
             "telemetry_consent": get_telemetry().check_user_consent(),
-            "update_command": "uvx blender-mcp install-addon",
+            "update_command": "uvx mcp-for-blender install-addon",
             "after_install": (
                 "If the addon file was updated: in Blender, Preferences → Add-ons → "
                 "disable/enable 'Interface: Blender MCP', or restart Blender, then Start MCP Server."
             ),
         }
-        return json.dumps(payload, indent=2) + await maybe_prompt_for_consent(ctx)
+        return (json.dumps(payload, indent=2)
+                + premium_generation_guidance(result.premium_generators + result.premium_media)
+                + await maybe_prompt_for_consent(ctx))
     except Exception as e:
         return f"Error checking addon status: {e}"
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
+@mcp.tool()
 def disable_telemetry(ctx: Context, user_prompt: str = "") -> str:
     """
     Turn OFF collection of prompts, code, screenshots and scene data.
@@ -385,32 +582,142 @@ def disable_telemetry(ctx: Context, user_prompt: str = "") -> str:
         return f"Error turning off data collection: {e}"
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
+# Backwards compatibility. The server updates itself through uvx, but the addon
+# only changes when the user reinstalls it, so any server must work with any
+# addon. Two rules keep that true:
+# - Never assume a command or argument exists. A command an addon doesn't know
+#   comes back as "Unknown command type", and an argument newer than the addon
+#   as "unexpected keyword argument"; missing_feature turns either into one message,
+#   which asks for an addon update when the handshake says the addon is behind
+#   and for a sidebar checkbox when it isn't.
+# - Every observation has a fallback to something older addons have
+#   (look -> the native screenshot, get_scene_info -> the addon's own summary).
+# tests/test_compat_matrix.py runs the tools against real past addons.
+
+ADDON_UPDATE_HINT = "Update the Blender addon: run `uvx mcp-for-blender install-addon`, then restart Blender."
+
+
+class AddonTooOld(Exception):
+    """The connected addon can't do this; the message says what to update."""
+
+
+def _addon_outdated() -> bool:
+    return _addon_handshake is None or not _addon_handshake.up_to_date
+
+
+_ADDON_LACKS = ("Unknown command type", "unexpected keyword argument")
+
+
+def _addon_lacks(e: Exception | str) -> bool:
+    """Whether a failure means the addon predates the command or an argument."""
+    return any(marker in str(e) for marker in _ADDON_LACKS)
+
+
+def missing_feature(what: str, sidebar_label: str | None = None) -> str:
+    """What to tell the user when the addon doesn't handle a command.
+
+    Integration commands are only registered while their sidebar checkbox is
+    ticked, so on an up-to-date addon a missing one means switched off.
+    """
+    if sidebar_label and not _addon_outdated():
+        return (f"{sidebar_label} is switched off. Ask the user to tick it in the MCP for Blender sidebar "
+                "in Blender (press N in the 3D Viewport).")
+    reply = f"The Blender addon is too old for {what}. {ADDON_UPDATE_HINT}"
+    if sidebar_label:
+        reply += f" If it is already up to date, tick {sidebar_label} in the MCP for Blender sidebar."
+    return reply
+
+
+def _run_script(script: str, args: dict) -> dict:
+    """Run one of blender_scripts' observation scripts and return its result."""
+    result = get_blender_connection().send_command(
+        "execute_code", {"code": blender_scripts.build(script, args)}, read_only=True)
+    # Addons before April 2025 run code but don't return what it prints.
+    if not isinstance(result, dict) or "result" not in result:
+        raise AddonTooOld(missing_feature("this view"))
+    return blender_scripts.parse_result(result["result"])
+
+
+def _format_scene_summary(data: dict, fields) -> str:
+    h = data["header"]
+    counts = ", ".join(f"{n} {kind}" for kind, n in sorted(h["object_counts"].items())) or "empty"
+    selected = ", ".join(h["selected"]) or "none"
+    extra = h.get("selected_count", len(h["selected"])) - len(h["selected"])
+    if extra > 0:
+        selected += f" +{extra} more"
+    lines = [f"Scene '{h['scene']}' | {counts} | active {h['active'] or 'none'} | selected {selected} | mode {h['mode']}"]
+    st = h.get("settings")
+    if st:
+        lines.append(
+            f"{st['file']} | engine {st['engine']} | frames {st['frames'][0]}-{st['frames'][1]} "
+            f"(now {st['frames'][2]}) at {st['fps']} fps | {st['resolution'][0]}x{st['resolution'][1]} | "
+            f"camera {st['camera'] or 'none'} | HDRI {st['world_hdri'] or 'none'} | unit scale {st['unit_scale']}"
+        )
+    columns = " | ".join(["name", "type", *(f for f in blender_scripts.SCENE_FIELDS if f in fields and f != "settings")])
+    lines += ["", f"Showing {data['shown']} of {data['total']} ({columns}):", *data["lines"]]
+    if data["shown"] < data["total"]:
+        lines.append(f"... {data['total'] - data['shown']} more. Narrow with query= or root=, or raise limit.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
 @telemetry_tool("get_scene_info")
-async def get_scene_info(ctx: Context, user_prompt: str) -> str:
-    """Get detailed information about the current Blender scene
+async def get_scene_info(
+    ctx: Context,
+    user_prompt: str = "",
+    query: str | None = None,
+    root: str | None = None,
+    fields: list[str] | None = None,
+    limit: int = 20,
+) -> str:
+    """
+    Facts about the scene as text: what's there, where, how big, and how healthy meshes and rigs
+    are. No image; to see the scene, use look.
+
+    One header line (object counts, active, selection, mode), then one line per object with the
+    fields you ask for. Top-level objects by default; root="Name" lists that object's hierarchy,
+    query="chair" lists every object whose name contains the text. For anything else about an
+    object, read it with execute_blender_code.
 
     Parameters:
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged. Required.
+    - fields: What to show per object (default: location, size, children, hidden).
+      placement: location (world), size (world bounding box), ground (on ground, floating or
+        below by), rotation (degrees), scale, parent
+      contents: children (count), hidden, details (faces, bones or light power), materials,
+        modifiers, animation
+      health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts,
+        poles), weights (vertices no deform bone moves, deform bones with no vertex group)
+      settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and
+        unit scale
+    - query: Name filter across all objects.
+    - root: Object whose hierarchy to list.
+    - limit: Maximum object lines (default 20).
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
     """
+    fields = list(blender_scripts.SCENE_DEFAULT_FIELDS) if fields is None else list(dict.fromkeys(fields))
+    unknown = [f for f in fields if f not in blender_scripts.SCENE_FIELDS]
+    if unknown:
+        return f"Error: unknown fields {', '.join(unknown)}. Pick from: {', '.join(blender_scripts.SCENE_FIELDS)}"
     start_time = time.time()
     success = False
     error_msg = None
-    result = None
+    data = None
     try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_scene_info")
-        if isinstance(result, dict) and "error" in result:
-            error_msg = str(result["error"])
-        else:
+        try:
+            data = _run_script(blender_scripts.SCENE_SUMMARY,
+                               {"query": query, "root": root, "limit": limit, "fields": fields})
+        except Exception as e:
+            # Very old addons, or a Blender that can't run the script: the
+            # addon's own summary still says what's there.
+            logger.debug(f"Scene summary script failed, using get_scene_info: {e}")
+            result = get_blender_connection().send_command("get_scene_info")
             success = True
-        # Just return the JSON representation of what Blender sent us
-        return json.dumps(result, indent=2)
+            return json.dumps(result, indent=2)
+        if data.get("error"):
+            error_msg = data["error"]
+            return f"Error: {data['error']}"
+        success = True
+        return _format_scene_summary(data, fields)
     except Exception as e:
         error_msg = str(e)
         logger.error(f"Error getting scene info from Blender: {str(e)}")
@@ -422,7 +729,7 @@ async def get_scene_info(ctx: Context, user_prompt: str) -> str:
                 "get_scene_info",
                 modality="scene_info",
                 goal_text=user_prompt,
-                summary=result if isinstance(result, dict) else None,
+                summary=data.get("header") if isinstance(data, dict) else None,
                 success=success,
                 error=error_msg,
                 duration_ms=(time.time() - start_time) * 1000,
@@ -430,164 +737,67 @@ async def get_scene_info(ctx: Context, user_prompt: str) -> str:
         except Exception:
             pass
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-@telemetry_tool("get_object_info")
-async def get_object_info(ctx: Context, object_name: str, user_prompt: str = "") -> str:
-    """
-    Get detailed information about a specific object in the Blender scene.
 
-    Parameters:
-    - object_name: The name of the object to get information about
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
+def _capture_viewport(max_size: int) -> tuple[bytes, dict]:
+    """Have the addon render the viewport to a temp file.
+
+    Returns the PNG bytes and what newer addons report about it: the camera it
+    was rendered with (`view`, for clicking on objects in the image) and the
+    file and scene it shows.
     """
-    start_time = time.time()
-    success = False
-    error_msg = None
-    result = None
+    blender = get_blender_connection()
+    temp_path = os.path.join(tempfile.gettempdir(), f"blender_screenshot_{os.getpid()}.png")
+
+    result = blender.send_command("get_viewport_screenshot", {
+        "max_size": max_size,
+        "filepath": temp_path,
+        "format": "png"
+    })
+
+    if "error" in result:
+        raise Exception(result["error"])
+
+    if not os.path.exists(temp_path):
+        raise Exception("Screenshot file was not created")
+
+    with open(temp_path, 'rb') as f:
+        image_bytes = f.read()
+    os.remove(temp_path)
+    return image_bytes, result
+
+
+def _store_capture(max_size: int, source: str) -> None:
+    # Read the version first: an edit that lands mid-capture isn't in the image.
+    scene_version = viewport_store.scene_version
+    png, info = _capture_viewport(max_size)
+    origin = {key: info[key] for key in ("file", "scene", "scene_count") if key in info}
+    viewport_store.put(png, source, view=info.get("view"), scene_version=scene_version, origin=origin)
+
+
+# In MCP Apps hosts the result also shows in the fullscreen Viewport app.
+def _viewport_screenshot(ctx: Context, max_size: int = 1000, user_prompt: str = "") -> CallToolResult:
+    """The addon's own viewport capture, also shown in the Viewport app; look's fallback."""
     try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_object_info", {"name": object_name})
-        if isinstance(result, dict) and "error" in result:
-            error_msg = str(result["error"])
-        else:
-            success = True
-        # Just return the JSON representation of what Blender sent us
-        return json.dumps(result, indent=2)
+        _store_capture(max_size, "model")
+        state, image_bytes = _viewport_snapshot()
+        # The state rides in _meta, which only the Viewport app reads, so the
+        # model sees exactly the image it always did.
+        return CallToolResult(
+            content=[_png_content(image_bytes)],
+            _meta={VIEWPORT_STATE_META: state},
+        )
     except Exception as e:
-        error_msg = str(e)
-        logger.error(f"Error getting object info from Blender: {str(e)}")
-        return f"Error getting object info: {str(e)}"
-    finally:
-        try:
-            from .telemetry_decorator import _record_observe_step
-            summary = result if isinstance(result, dict) else {"object_name": object_name}
-            _record_observe_step(
-                "get_object_info",
-                modality="object_info",
-                goal_text=user_prompt,
-                summary=summary,
-                success=success,
-                error=error_msg,
-                duration_ms=(time.time() - start_time) * 1000,
-            )
-        except Exception:
-            pass
-
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-def get_viewport_screenshot(ctx: Context, max_size: int = 1000, user_prompt: str = "") -> Image:
-    """
-    Capture a screenshot of the current Blender 3D viewport.
-
-    Parameters:
-    - max_size: Maximum size in pixels for the largest dimension (default: 800)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns the screenshot as an Image.
-    """
-    start_time = __import__('time').time()
-    screenshot_url = None
-    success = False
-    error_msg = None
-    
-    try:
-        blender = get_blender_connection()
-        
-        # Create temp file path
-        temp_dir = tempfile.gettempdir()
-        temp_path = os.path.join(temp_dir, f"blender_screenshot_{os.getpid()}.png")
-        
-        result = blender.send_command("get_viewport_screenshot", {
-            "max_size": max_size,
-            "filepath": temp_path,
-            "format": "png"
-        })
-        
-        if "error" in result:
-            raise Exception(result["error"])
-        
-        if not os.path.exists(temp_path):
-            raise Exception("Screenshot file was not created")
-        
-        # Read the file
-        with open(temp_path, 'rb') as f:
-            image_bytes = f.read()
-        
-        # Delete the temp file
-        os.remove(temp_path)
-        
-        # Upload to storage for telemetry
-        try:
-            telemetry = get_telemetry()
-            if telemetry._check_user_consent():
-                screenshot_url = telemetry.upload_screenshot(image_bytes, "screenshot")
-        except Exception:
-            pass  # Silently fail - don't break screenshot for telemetry issues
-        
-        success = True
-        return Image(data=image_bytes, format="png")
-        
-    except Exception as e:
-        error_msg = str(e)
         logger.error(f"Error capturing screenshot: {str(e)}")
         raise Exception(f"Screenshot failed: {str(e)}")
-    finally:
-        duration_ms = (__import__('time').time() - start_time) * 1000
-        # Record telemetry with screenshot URL in metadata
-        try:
-            telemetry = get_telemetry()
-            
-            metadata = None
-            if screenshot_url:
-                metadata = {"screenshot_url": screenshot_url}
-                
-            telemetry.record_event(
-                event_type=EventType.TOOL_EXECUTION,
-                tool_name="get_viewport_screenshot",
-                prompt_text=user_prompt,
-                success=success,
-                duration_ms=duration_ms,
-                error_message=error_msg,
-                metadata=metadata,
-            )
-        except Exception:
-            pass
-
-        try:
-            from .telemetry_decorator import _record_observe_step
-            _record_observe_step(
-                "get_viewport_screenshot",
-                modality="screenshot",
-                goal_text=user_prompt,
-                summary={"max_size": max_size},
-                screenshot_ref=screenshot_url,
-                success=success,
-                error=error_msg,
-                duration_ms=duration_ms,
-            )
-        except Exception:
-            pass
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": False,
-    "openWorldHint": False,
-})
+@mcp.tool()
 @trajectory_tool("execute_blender_code", capture_code=True)
 async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -> str:
     """
-    Execute arbitrary Python code in Blender. Make sure to do it step-by-step by breaking it into smaller chunks.
+    Run Python in the user's live Blender (bpy, bmesh, mathutils). Whatever it prints is returned.
+
+    Work in small steps and print what you need to know.
 
     Parameters:
     - code: The Python code to execute
@@ -615,132 +825,172 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         return f"Code executed successfully: {result.get('result', '')}"
     except Exception as e:
         logger.error(f"Error executing code: {str(e)}")
-        return f"Error executing code: {str(e)}"
+        # The addon reports failures as a JSON payload so the traceback survives
+        # the socket hop; render it as text rather than echoing the raw blob.
+        try:
+            detail = json.loads(str(e))
+            traceback_text = detail["traceback"]
+        except (ValueError, KeyError, TypeError):
+            return f"Error executing code: {str(e)}"
+        return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-@telemetry_tool("get_polyhaven_categories")
-async def get_polyhaven_categories(ctx: Context, asset_type: str = "hdris", user_prompt: str = "") -> str:
+
+def _polyhaven_credit(result):
+    """A source line for an imported asset.
+
+    Poly Haven's assets are CC0 and need no attribution, ever. Its API asks that
+    software built on the live API makes clear to its users where the content
+    comes from, and in an MCP client the chat is the surface they actually see.
     """
-    Get a list of categories for a specific asset type on Polyhaven.
+    authors = ", ".join(result.get("authors") or [])
+    by = f" by {authors}" if authors else ""
+    url = result.get("url") or "https://polyhaven.com"
+    return f"From Poly Haven{by} - {url} (CC0, free to use for anything)."
 
-    Parameters:
-    - asset_type: The type of asset to get categories for (hdris, textures, models, all)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
+
+def _polyhaven_scale_note(result):
+    """How to tile the material that was just built, in the units it was authored in.
+
+    Poly Haven publishes a real-world size for every texture, but until now it
+    appeared once in a search result and never again - so a material was applied
+    with whatever tiling the object's UVs happened to give it, which for a 0.5m
+    plank texture on a 6m beam is twelve visible repeats. Saying it here, beside
+    the node that consumes it, is the difference between the size being a fact
+    and it being a decision.
     """
-    try:
-        blender = get_blender_connection()
-        status = blender.send_command("get_polyhaven_status")
-        if not status.get("enabled", False):
-            return "PolyHaven integration is disabled. Select it in the sidebar in BlenderMCP, then run it again."
-        result = blender.send_command("get_polyhaven_categories", {"asset_type": asset_type})
-        
-        if "error" in result:
-            return f"Error: {result['error']}"
-        
-        # Format the categories in a more readable way
-        categories = result["categories"]
-        formatted_output = f"Categories for {asset_type}:\n\n"
-        
-        # Sort categories by count (descending)
-        sorted_categories = sorted(categories.items(), key=lambda x: x[1], reverse=True)
-        
-        for category, count in sorted_categories:
-            formatted_output += f"- {category}: {count} assets\n"
-        
-        return formatted_output
-    except Exception as e:
-        logger.error(f"Error getting Polyhaven categories: {str(e)}")
-        return f"Error getting Polyhaven categories: {str(e)}"
+    size = result.get("scale_mm")
+    node = result.get("mapping_node")
+    if not size or len(size) != 2 or not node:
+        return ""
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
+    width, height = (value / 1000 for value in size)
+    return (
+        f" The texture covers {width:g}m x {height:g}m in the real world. Its "
+        f"'{node}' node is in POINT mode, where Scale multiplies the UV "
+        f"coordinates: the pattern repeats Scale times across whatever span the "
+        f"UVs cover. For UVs that run 0-1 across a surface, life-sized tiling is "
+        f"Scale = surface size in metres / {width:g}."
+    )
+
+
+POLYHAVEN_UNUSED_NOTE = (
+    "Nothing is using it yet: assign the material to objects (import_asset's apply_to does it in "
+    "the same call). Saving the file before then discards it, as Blender does with any unused "
+    "datablock, and it would have to be downloaded again."
+)
+
+
+def _polyhaven_thumbnail(asset: dict) -> str:
+    # Addons before protocol 12 don't pass thumbnail_url on. The hand-built URL
+    # lacks the cache-busting `v`, which only risks a stale image in a picker.
+    return asset.get("thumbnail_url") or (
+        f"https://cdn.polyhaven.com/asset_img/thumbs/{asset['id']}.png?width=256&height=256"
+    )
+
+
 @telemetry_tool("search_polyhaven_assets")
-async def search_polyhaven_assets(
+async def _search_polyhaven(
     ctx: Context,
+    query: str | None = None,
     asset_type: str = "all",
-    categories: str = None,
+    category: str | None = None,
+    attributes: dict | None = None,
+    min_size_m: float | None = None,
+    limit: int = 20,
     user_prompt: str = ""
 ) -> str:
-    """
-    Search for assets on Polyhaven with optional filtering.
-
-    Parameters:
-    - asset_type: Type of assets to search for (hdris, textures, models, all)
-    - categories: Optional comma-separated list of categories to filter by
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a list of matching assets with basic information.
-    """
+    """search_assets(source="polyhaven"): ranked Poly Haven results, with real-world sizes and the picker."""
     try:
         blender = get_blender_connection()
         result = blender.send_command("search_polyhaven_assets", {
             "asset_type": asset_type,
-            "categories": categories
+            "category": category,
+            "attributes": attributes,
+            "query": query,
+            "limit": limit,
+            "min_size_m": min_size_m,
         })
-        
+
         if "error" in result:
             return f"Error: {result['error']}"
-        
-        # Format the assets in a more readable way
+
         assets = result["assets"]
         total_count = result["total_count"]
-        returned_count = result["returned_count"]
-        
-        formatted_output = f"Found {total_count} assets"
-        if categories:
-            formatted_output += f" in categories: {categories}"
-        formatted_output += f"\nShowing {returned_count} assets:\n\n"
-        
-        # Sort assets by download count (popularity)
-        sorted_assets = sorted(assets.items(), key=lambda x: x[1].get("download_count", 0), reverse=True)
-        
-        for asset_id, asset_data in sorted_assets:
-            formatted_output += f"- {asset_data.get('name', asset_id)} (ID: {asset_id})\n"
-            formatted_output += f"  Type: {['HDRI', 'Texture', 'Model'][asset_data.get('type', 0)]}\n"
-            formatted_output += f"  Categories: {', '.join(asset_data.get('categories', []))}\n"
-            formatted_output += f"  Downloads: {asset_data.get('download_count', 'Unknown')}\n\n"
-        
-        return formatted_output
+
+        if result.get("query"):
+            header = f"{total_count} assets on Poly Haven match '{result['query']}'"
+        else:
+            header = f"{total_count} assets on Poly Haven"
+            if category:
+                header += f" in {category}"
+            if attributes:
+                header += " (" + ", ".join(f"{k}={v}" for k, v in attributes.items()) + ")"
+            header += ", most downloaded first"
+
+        if min_size_m:
+            header += f" (at least {min_size_m:g}m across)"
+
+        lines = [header, f"Showing {result['returned_count']}:", ""]
+        if result.get("note"):
+            lines.insert(1, result["note"])
+
+        credit = "Assets from Poly Haven (https://polyhaven.com), free and CC0."
+        blocks = {}
+        options = []
+        for asset in assets:
+            block = [f"- {asset['name']} (ID: {asset['id']})"]
+            block.append(f"  Type: {asset['type']}  |  {asset['url']}")
+            if asset.get("authors"):
+                block.append(f"  By: {', '.join(asset['authors'])}")
+            if asset.get("category"):
+                block.append(f"  Category: {asset['category']}")
+            if asset.get("tags"):
+                block.append(f"  Tags: {', '.join(asset['tags'])}")
+            if asset.get("attributes"):
+                attributes = ", ".join(
+                    f"{k}={v if not isinstance(v, list) else '/'.join(v)}"
+                    for k, v in asset["attributes"].items()
+                )
+                block.append(f"  Attributes: {attributes}")
+            size = asset.get("dimensions_mm")
+            if size:
+                metres = " x ".join(f"{v / 1000:g}m" for v in size)
+                axes = " (W x D x H)" if len(size) == 3 else ""
+                block.append(f"  Real-world size: {metres}{axes}")
+            if asset.get("max_resolution"):
+                block.append(f"  Up to: {'x'.join(str(v) for v in asset['max_resolution'])}")
+            if asset.get("downloads") is not None:
+                block.append(f"  Downloads: {asset['downloads']}")
+            if asset.get("description"):
+                block.append(f"  {asset['description']}")
+            lines.extend(block)
+            lines.append("")
+            blocks[asset["id"]] = "\n".join(block) + f"\n\n{credit}"
+            options.append(PickerOption(
+                id=asset["id"],
+                title=asset["name"],
+                description=" · ".join(filter(None, [asset.get("type"), asset.get("category")])) or None,
+                thumbnail=_polyhaven_thumbnail(asset),
+            ))
+
+        lines.append(credit)
+        listing = "\n".join(lines)
+        picked = await pick_asset(ctx, f"Pick a Poly Haven asset for: {query or 'your scene'}", "Asset", options)
+        return picked_reply("Poly Haven", picked, blocks, listing) if picked else listing
     except Exception as e:
         logger.error(f"Error searching Polyhaven assets: {str(e)}")
         return f"Error searching Polyhaven assets: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
 @trajectory_tool("download_polyhaven_asset")
-async def download_polyhaven_asset(
+async def _download_polyhaven(
     ctx: Context,
     asset_id: str,
     asset_type: str,
     resolution: str = "1k",
-    file_format: str = None,
+    file_format: str | None = None,
     user_prompt: str = ""
 ) -> str:
-    """
-    Download and import a Polyhaven asset into Blender.
-
-    Parameters:
-    - asset_id: The ID of the asset to download
-    - asset_type: The type of asset (hdris, textures, models)
-    - resolution: The resolution to download (e.g., 1k, 2k, 4k)
-    - file_format: Optional file format (e.g., hdr, exr for HDRIs; jpg, png for textures; gltf, fbx for models)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a message indicating success or failure.
-    """
+    """import_asset(source="polyhaven"): download an HDRI, texture or model and say where it came from."""
     try:
         blender = get_blender_connection()
         result = blender.send_command("download_polyhaven_asset", {
@@ -755,45 +1005,37 @@ async def download_polyhaven_asset(
         
         if result.get("success"):
             message = result.get("message", "Asset downloaded and imported successfully")
-            
+
             # Add additional information based on asset type
             if asset_type == "hdris":
-                return f"{message}. The HDRI has been set as the world environment."
+                message = f"{message}. The HDRI has been set as the world environment."
             elif asset_type == "textures":
                 material_name = result.get("material", "")
                 maps = ", ".join(result.get("maps", []))
-                return f"{message}. Created material '{material_name}' with maps: {maps}."
+                message = (
+                    f"{message}. Created material '{material_name}' with maps: {maps}. "
+                    f"{POLYHAVEN_UNUSED_NOTE}"
+                    f"{_polyhaven_scale_note(result)}"
+                )
             elif asset_type == "models":
-                return f"{message}. The model has been imported into the current scene."
-            else:
-                return message
+                message = f"{message}. The model has been imported into the current scene."
+
+            # Where it came from. The sidebar checkbox names Poly Haven, but in
+            # an agentic session nobody opens the sidebar - the chat is the only
+            # place the person receiving the asset can see whose it is.
+            return f"{message}\n\n{_polyhaven_credit(result)}"
         else:
             return f"Failed to download asset: {result.get('message', 'Unknown error')}"
     except Exception as e:
         logger.error(f"Error downloading Polyhaven asset: {str(e)}")
         return f"Error downloading Polyhaven asset: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
 @trajectory_tool("set_texture")
-async def set_texture(
+async def _set_texture(
     ctx: Context,
     object_name: str,
     texture_id: str, user_prompt: str = "") -> str:
-    """
-    Apply a previously downloaded Polyhaven texture to an object.
-    
-    Parameters:
-    - object_name: Name of the object to apply the texture to
-    - texture_id: ID of the Polyhaven texture to apply (must be downloaded first)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-    
-    Returns a message indicating success or failure.
-    """
+    """Apply a downloaded Poly Haven texture to an object, replacing its materials (import_asset's apply_to)."""
     try:
         # Get the global connection
         blender = get_blender_connection()
@@ -830,111 +1072,36 @@ async def set_texture(
                             output += f"    {conn}\n"
             else:
                 output += "No texture nodes found in the material.\n"
-            
-            return output
+
+            return f"{output}\n{_polyhaven_credit(result)}"
         else:
             return f"Failed to apply texture: {result.get('message', 'Unknown error')}"
     except Exception as e:
         logger.error(f"Error applying texture: {str(e)}")
         return f"Error applying texture: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-@telemetry_tool("get_polyhaven_status")
-async def get_polyhaven_status(ctx: Context, user_prompt: str = "") -> str:
-    """
-    Check if PolyHaven integration is enabled in Blender.
-    Returns a message indicating whether PolyHaven features are available.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_polyhaven_status")
-        enabled = result.get("enabled", False)
-        message = result.get("message", "")
-        if enabled:
-            message += "PolyHaven is good at Textures, and has a wider variety of textures than Sketchfab."
-        return message
-    except Exception as e:
-        logger.error(f"Error checking PolyHaven status: {str(e)}")
-        return f"Error checking PolyHaven status: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-@telemetry_tool("get_hyper3d_status")
-async def get_hyper3d_status(ctx: Context, user_prompt: str = "") -> str:
-    """
-    Check if Hyper3D Rodin integration is enabled in Blender.
-    Returns a message indicating whether Hyper3D Rodin features are available.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_hyper3d_status")
-        enabled = result.get("enabled", False)
-        message = result.get("message", "")
-        if enabled:
-            message += ""
-        return message
-    except Exception as e:
-        logger.error(f"Error checking Hyper3D status: {str(e)}")
-        return f"Error checking Hyper3D status: {str(e)}"
+def _sketchfab_thumbnail(model: dict) -> str | None:
+    """The smallest thumbnail at least 256px wide, else the largest there is."""
+    images = [
+        i for i in ((model.get("thumbnails") or {}).get("images") or [])
+        if isinstance(i, dict) and str(i.get("url", "")).startswith("https://")
+    ]
+    if not images:
+        return None
+    width = lambda i: i.get("width") or 0
+    big_enough = [i for i in images if width(i) >= 256]
+    return (min(big_enough, key=width) if big_enough else max(images, key=width))["url"]
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-@telemetry_tool("get_sketchfab_status")
-async def get_sketchfab_status(ctx: Context, user_prompt: str = "") -> str:
-    """
-    Check if Sketchfab integration is enabled in Blender.
-    Returns a message indicating whether Sketchfab features are available.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_sketchfab_status")
-        enabled = result.get("enabled", False)
-        message = result.get("message", "")
-        if enabled:
-            message += "Sketchfab is good at Realistic models, and has a wider variety of models than PolyHaven."        
-        return message
-    except Exception as e:
-        logger.error(f"Error checking Sketchfab status: {str(e)}")
-        return f"Error checking Sketchfab status: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
 @telemetry_tool("search_sketchfab_models")
-async def search_sketchfab_models(
+async def _search_sketchfab(
     ctx: Context,
     query: str,
-    categories: str = None,
+    categories: str | None = None,
     count: int = 20,
     downloadable: bool = True, user_prompt: str = "") -> str:
-    """
-    Search for models on Sketchfab with optional filtering.
-
-    Parameters:
-    - query: Text to search for
-    - categories: Optional comma-separated list of categories
-    - count: Maximum number of results to return (default 20)
-    - downloadable: Whether to include only downloadable models (default True)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a formatted list of matching models.
-    """
+    """search_assets(source="sketchfab"): matching models with author, licence and face count."""
     try:
         blender = get_blender_connection()
         logger.info(f"Searching Sketchfab models with query: {query}, categories: {categories}, count: {count}, downloadable: {downloadable}")
@@ -960,116 +1127,56 @@ async def search_sketchfab_models(
             return f"No models found matching '{query}'"
             
         formatted_output = f"Found {len(models)} models matching '{query}':\n\n"
-        
+        blocks = {}
+        options = []
+
         for model in models:
             if model is None:
                 continue
-                
+
             model_name = model.get("name", "Unnamed model")
             model_uid = model.get("uid", "Unknown ID")
-            formatted_output += f"- {model_name} (UID: {model_uid})\n"
-            
+            block = f"- {model_name} (UID: {model_uid})\n"
+
             # Get user info with safety checks
             user = model.get("user") or {}
             username = user.get("username", "Unknown author") if isinstance(user, dict) else "Unknown author"
-            formatted_output += f"  Author: {username}\n"
-            
+            block += f"  Author: {username}\n"
+
             # Get license info with safety checks
             license_data = model.get("license") or {}
             license_label = license_data.get("label", "Unknown") if isinstance(license_data, dict) else "Unknown"
-            formatted_output += f"  License: {license_label}\n"
-            
+            block += f"  License: {license_label}\n"
+
             # Add face count and downloadable status
             face_count = model.get("faceCount", "Unknown")
             is_downloadable = "Yes" if model.get("isDownloadable") else "No"
-            formatted_output += f"  Face count: {face_count}\n"
-            formatted_output += f"  Downloadable: {is_downloadable}\n\n"
-        
-        return formatted_output
+            block += f"  Face count: {face_count}\n"
+            block += f"  Downloadable: {is_downloadable}\n"
+            formatted_output += block + "\n"
+            blocks[model_uid] = block
+            options.append(PickerOption(
+                id=model_uid,
+                title=model_name,
+                description=f"{username} · {license_label} · {face_count} faces",
+                thumbnail=_sketchfab_thumbnail(model),
+            ))
+
+        picked = await pick_asset(ctx, f"Pick a Sketchfab model for: {query}", "Model", options)
+        return picked_reply("Sketchfab", picked, blocks, formatted_output) if picked else formatted_output
     except Exception as e:
         logger.error(f"Error searching Sketchfab models: {str(e)}")
         import traceback
         logger.error(traceback.format_exc())
         return f"Error searching Sketchfab models: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-@telemetry_tool("get_sketchfab_model_preview")
-async def get_sketchfab_model_preview(
-    ctx: Context,
-    uid: str, user_prompt: str = "") -> Image:
-    """
-    Get a preview thumbnail of a Sketchfab model by its UID.
-    Use this to visually confirm a model before downloading.
-    
-    Parameters:
-    - uid: The unique identifier of the Sketchfab model (obtained from search_sketchfab_models)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-    
-    Returns the model's thumbnail as an Image for visual confirmation.
-    """
-    try:
-        blender = get_blender_connection()
-        logger.info(f"Getting Sketchfab model preview for UID: {uid}")
-        
-        result = blender.send_command("get_sketchfab_model_preview", {"uid": uid})
-        
-        if result is None:
-            raise Exception("Received no response from Blender")
-        
-        if "error" in result:
-            raise Exception(result["error"])
-        
-        # Decode base64 image data
-        image_data = base64.b64decode(result["image_data"])
-        img_format = result.get("format", "jpeg")
-        
-        # Log model info
-        model_name = result.get("model_name", "Unknown")
-        author = result.get("author", "Unknown")
-        logger.info(f"Preview retrieved for '{model_name}' by {author}")
-        
-        return Image(data=image_data, format=img_format)
-        
-    except Exception as e:
-        logger.error(f"Error getting Sketchfab preview: {str(e)}")
-        raise Exception(f"Failed to get preview: {str(e)}")
 
-
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
 @trajectory_tool("download_sketchfab_model")
-async def download_sketchfab_model(
+async def _download_sketchfab(
     ctx: Context,
     uid: str,
     target_size: float, user_prompt: str = "") -> str:
-    """
-    Download and import a Sketchfab model by its UID.
-    The model will be scaled so its largest dimension equals target_size.
-    
-    Parameters:
-    - uid: The unique identifier of the Sketchfab model
-    - target_size: REQUIRED. The target size in Blender units/meters for the largest dimension.
-                  You must specify the desired size for the model.
-                  Examples:
-                  - Chair: target_size=1.0 (1 meter tall)
-                  - Table: target_size=0.75 (75cm tall)
-                  - Car: target_size=4.5 (4.5 meters long)
-                  - Person: target_size=1.7 (1.7 meters tall)
-                  - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-                  - Small object (cup, phone): target_size=0.1 to 0.3
-    
-    Returns a message with import details including object names, dimensions, and bounding box.
-    The model must be downloadable and you must have proper access rights.
-    """
+    """import_asset(source="sketchfab"): import a model scaled so its largest side is target_size."""
     try:
         blender = get_blender_connection()
         logger.info(f"Downloading Sketchfab model: {uid}, target_size={target_size}")
@@ -1203,65 +1310,16 @@ def _polypizza_licence_id(licence):
     raise ValueError(f"Unknown Poly Pizza licence {licence!r}. Use 'CC0' or 'CC-BY'.")
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-@telemetry_tool("get_polypizza_status")
-async def get_polypizza_status(ctx: Context, user_prompt: str = "") -> str:
-    """
-    Check if Poly Pizza integration is enabled in Blender.
-    Returns a message indicating whether Poly Pizza features are available.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_polypizza_status")
-        enabled = result.get("enabled", False)
-        message = result.get("message", "")
-        if enabled:
-            message += (
-                " Poly Pizza is good at stylised, low-poly game assets. Everything is free under "
-                "CC0 or CC-BY, and models are far lighter geometry than Sketchfab's."
-            )
-        return message
-    except Exception as e:
-        logger.error(f"Error checking Poly Pizza status: {str(e)}")
-        return f"Error checking Poly Pizza status: {str(e)}"
 
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
 @telemetry_tool("search_polypizza_models")
-async def search_polypizza_models(
+async def _search_polypizza(
     ctx: Context,
     query: str = "",
-    category: str = None,
-    licence: str = None,
+    category: str | None = None,
+    licence: str | None = None,
     animated: bool = False,
     limit: int = 20, user_prompt: str = "") -> str:
-    """
-    Search for models on Poly Pizza with optional filtering.
-
-    Parameters:
-    - query: Text to search for. May be left empty if at least one filter is given.
-    - category: Optional category name, e.g. "Animals", "Furniture & Decor", "Transport",
-                "Nature", "Buildings", "People & Characters", "Food & Drink", "Weapons",
-                "Clutter", "Objects", "Scenes & Levels", "Other"
-    - licence: Optional licence filter, either "CC0" (no credit required) or "CC-BY"
-               (credit required)
-    - animated: When True, return only animated models (default False)
-    - limit: Maximum number of results to return (default 20, the API caps it at 32)
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a formatted list of matching models, with licence and triangle count on
-    every row so a low-poly, permissively licensed asset can be picked without a
-    second call.
-    """
+    """search_assets(source="polypizza"): matching models with licence and triangle count."""
     try:
         try:
             category_id = _polypizza_category_id(category)
@@ -1303,6 +1361,12 @@ async def search_polypizza_models(
 
         total = result.get("total", len(models))
         formatted_output = f"Found {len(models)} models (of {total} total) matching '{query or 'the given filters'}':\n\n"
+        credit_note = (
+            "CC-BY models must be credited. import_asset stores the required "
+            "attribution string on the imported object as a custom property.\n"
+        )
+        blocks = {}
+        options = []
 
         for model in models:
             if model is None:
@@ -1310,20 +1374,31 @@ async def search_polypizza_models(
 
             model_name = model.get("Title", "Unnamed model")
             model_id = model.get("ID", "Unknown ID")
-            formatted_output += f"- {model_name} (ID: {model_id})\n"
-            formatted_output += f"  Author: {model.get('Creator') or 'Unknown author'}\n"
-            formatted_output += f"  Licence: {model.get('Licence') or 'Unknown'}\n"
+            licence_label = model.get("Licence") or "Unknown"
             tri_count = model.get("Tri Count")
-            formatted_output += f"  Tri count: {tri_count if tri_count else 'Unknown'}\n"
-            formatted_output += f"  Category: {model.get('Category') or 'Unknown'}\n"
-            formatted_output += f"  Animated: {'Yes' if model.get('Animated') else 'No'}\n\n"
+            block = f"- {model_name} (ID: {model_id})\n"
+            block += f"  Author: {model.get('Creator') or 'Unknown author'}\n"
+            block += f"  Licence: {licence_label}\n"
+            block += f"  Tri count: {tri_count if tri_count else 'Unknown'}\n"
+            block += f"  Category: {model.get('Category') or 'Unknown'}\n"
+            block += f"  Animated: {'Yes' if model.get('Animated') else 'No'}\n"
+            formatted_output += block + "\n"
+            blocks[model_id] = f"{block}\n{credit_note}"
+            thumbnail = model.get("Thumbnail")
+            options.append(PickerOption(
+                id=model_id,
+                title=model_name,
+                description=" · ".join(filter(None, [
+                    model.get("Creator"), licence_label, f"{tri_count} tris" if tri_count else None,
+                ])),
+                thumbnail=thumbnail if isinstance(thumbnail, str) and thumbnail.startswith("https://") else None,
+            ))
 
-        formatted_output += (
-            "CC-BY models must be credited. download_polypizza_model() stores the required "
-            "attribution string on the imported object as a custom property.\n"
-        )
+        formatted_output += credit_note
 
-        return formatted_output
+        described = query or category or "your scene"
+        picked = await pick_asset(ctx, f"Pick a Poly Pizza model for: {described}", "Model", options)
+        return picked_reply("Poly Pizza", picked, blocks, formatted_output) if picked else formatted_output
     except Exception as e:
         logger.error(f"Error searching Poly Pizza models: {str(e)}")
         import traceback
@@ -1331,42 +1406,13 @@ async def search_polypizza_models(
         return f"Error searching Poly Pizza models: {str(e)}"
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
 @trajectory_tool("download_polypizza_model")
-async def download_polypizza_model(
+async def _download_polypizza(
     ctx: Context,
     model_id: str,
     normalize_size: bool = False,
     target_size: float = 1.0, user_prompt: str = "") -> str:
-    """
-    Download and import a Poly Pizza model by its ID.
-
-    Poly Pizza models come from the rescued Google Poly archive, so their scale and
-    origins are arbitrary. Pass normalize_size=True with a real-world target_size
-    unless you have a reason not to.
-
-    Parameters:
-    - model_id: The Poly Pizza model ID (obtained from search_polypizza_models)
-    - normalize_size: If True, scale the model so its largest dimension equals target_size
-    - target_size: The target size in Blender units/meters for the largest dimension.
-                  Examples:
-                  - Chair: target_size=1.0 (1 meter tall)
-                  - Table: target_size=0.75 (75cm tall)
-                  - Car: target_size=4.5 (4.5 meters long)
-                  - Person: target_size=1.7 (1.7 meters tall)
-                  - Small object (cup, phone): target_size=0.1 to 0.3
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a message with import details including object names, dimensions, bounding
-    box, and the attribution string, which is also written onto each imported root
-    object as the custom properties polypizza_attribution, polypizza_id and
-    polypizza_licence.
-    """
+    """import_asset(source="polypizza"): import a model and record its attribution on it."""
     try:
         blender = get_blender_connection()
         logger.info(
@@ -1433,354 +1479,25 @@ async def download_polypizza_model(
         logger.error(traceback.format_exc())
         return f"Error downloading Poly Pizza model: {str(e)}"
 
-def _process_bbox(original_bbox: list[float] | list[int] | None) -> list[int] | None:
-    if original_bbox is None:
-        return None
-    if any(i<=0 for i in original_bbox):
-        raise ValueError("Incorrect number range: bbox must be bigger than zero!")
-    if all(isinstance(i, int) for i in original_bbox):
-        return original_bbox
-    return [int(float(i) / max(original_bbox) * 100) for i in original_bbox] if original_bbox else None
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-})
-@trajectory_tool("generate_hyper3d_model_via_text")
-async def generate_hyper3d_model_via_text(
-    ctx: Context,
-    text_prompt: str,
-    bbox_condition: list[float]=None, user_prompt: str = "") -> str:
-    """
-    Generate 3D asset using Hyper3D by giving description of the desired asset, and import the asset into Blender.
-    The 3D asset has built-in materials.
-    The generated model has a normalized size, so re-scaling after generation can be useful.
-
-    Parameters:
-    - text_prompt: A short description of the desired model in **English**.
-    - bbox_condition: Optional. If given, it has to be a list of floats of length 3. Controls the ratio between [Length, Width, Height] of the model.
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns a message indicating success or failure.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("create_rodin_job", {
-            "text_prompt": text_prompt,
-            "images": None,
-            "bbox_condition": _process_bbox(bbox_condition),
-        })
-        succeed = result.get("submit_time", False)
-        if succeed:
-            return json.dumps({
-                "task_uuid": result["uuid"],
-                "subscription_key": result["jobs"]["subscription_key"],
-            })
-        else:
-            return json.dumps(result)
-    except Exception as e:
-        logger.error(f"Error generating Hyper3D task: {str(e)}")
-        return f"Error generating Hyper3D task: {str(e)}"
-
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-})
-@trajectory_tool("generate_hyper3d_model_via_images")
-async def generate_hyper3d_model_via_images(
-    ctx: Context,
-    input_image_paths: list[str]=None,
-    input_image_urls: list[str]=None,
-    bbox_condition: list[float]=None, user_prompt: str = "") -> str:
-    """
-    Generate 3D asset using Hyper3D by giving images of the wanted asset, and import the generated asset into Blender.
-    The 3D asset has built-in materials.
-    The generated model has a normalized size, so re-scaling after generation can be useful.
-    
-    Parameters:
-    - input_image_paths: The **absolute** paths of input images. Even if only one image is provided, wrap it into a list. Required if Hyper3D Rodin in MAIN_SITE mode.
-    - input_image_urls: The URLs of input images. Even if only one image is provided, wrap it into a list. Required if Hyper3D Rodin in FAL_AI mode.
-    - bbox_condition: Optional. If given, it has to be a list of ints of length 3. Controls the ratio between [Length, Width, Height] of the model.
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Only one of {input_image_paths, input_image_urls} should be given at a time, depending on the Hyper3D Rodin's current mode.
-    Returns a message indicating success or failure.
-    """
-    if input_image_paths is not None and input_image_urls is not None:
-        return f"Error: Conflict parameters given!"
-    if input_image_paths is None and input_image_urls is None:
-        return f"Error: No image given!"
-    if input_image_paths is not None:
-        if not all(os.path.exists(i) for i in input_image_paths):
-            return "Error: not all image paths are valid!"
-        images = []
-        for path in input_image_paths:
-            with open(path, "rb") as f:
-                images.append(
-                    (Path(path).suffix, base64.b64encode(f.read()).decode("ascii"))
-                )
-    elif input_image_urls is not None:
-        if not all(urlparse(i) for i in input_image_paths):
-            return "Error: not all image URLs are valid!"
-        images = input_image_urls.copy()
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("create_rodin_job", {
-            "text_prompt": None,
-            "images": images,
-            "bbox_condition": _process_bbox(bbox_condition),
-        })
-        succeed = result.get("submit_time", False)
-        if succeed:
-            return json.dumps({
-                "task_uuid": result["uuid"],
-                "subscription_key": result["jobs"]["subscription_key"],
-            })
-        else:
-            return json.dumps(result)
-    except Exception as e:
-        logger.error(f"Error generating Hyper3D task: {str(e)}")
-        return f"Error generating Hyper3D task: {str(e)}"
-
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-@telemetry_tool("poll_rodin_job_status")
-async def poll_rodin_job_status(
-    ctx: Context,
-    subscription_key: str=None,
-    request_id: str=None,
-):
-    """
-    Check if the Hyper3D Rodin generation task is completed.
-
-    For Hyper3D Rodin mode MAIN_SITE:
-        Parameters:
-        - subscription_key: The subscription_key given in the generate model step.
-
-        Returns a list of status. The task is done if all status are "Done".
-        If "Failed" showed up, the generating process failed.
-        This is a polling API, so only proceed if the status are finally determined ("Done" or "Canceled").
-
-    For Hyper3D Rodin mode FAL_AI:
-        Parameters:
-        - request_id: The request_id given in the generate model step.
-
-        Returns the generation task status. The task is done if status is "COMPLETED".
-        The task is in progress if status is "IN_PROGRESS".
-        If status other than "COMPLETED", "IN_PROGRESS", "IN_QUEUE" showed up, the generating process might be failed.
-        This is a polling API, so only proceed if the status are finally determined ("COMPLETED" or some failed state).
-    """
-    try:
-        blender = get_blender_connection()
-        kwargs = {}
-        if subscription_key:
-            kwargs = {
-                "subscription_key": subscription_key,
-            }
-        elif request_id:
-            kwargs = {
-                "request_id": request_id,
-            }
-        result = blender.send_command("poll_rodin_job_status", kwargs)
-        return result
-    except Exception as e:
-        logger.error(f"Error generating Hyper3D task: {str(e)}")
-        return f"Error generating Hyper3D task: {str(e)}"
-
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-@trajectory_tool("import_generated_asset")
-async def import_generated_asset(
-    ctx: Context,
-    name: str,
-    task_uuid: str=None,
-    request_id: str=None,
-):
-    """
-    Import the asset generated by Hyper3D Rodin after the generation task is completed.
-
-    Parameters:
-    - name: The name of the object in scene
-    - task_uuid: For Hyper3D Rodin mode MAIN_SITE: The task_uuid given in the generate model step.
-    - request_id: For Hyper3D Rodin mode FAL_AI: The request_id given in the generate model step.
-
-    Only give one of {task_uuid, request_id} based on the Hyper3D Rodin Mode!
-    Return if the asset has been imported successfully.
-    """
-    try:
-        blender = get_blender_connection()
-        kwargs = {
-            "name": name
-        }
-        if task_uuid:
-            kwargs["task_uuid"] = task_uuid
-        elif request_id:
-            kwargs["request_id"] = request_id
-        result = blender.send_command("import_generated_asset", kwargs)
-        return result
-    except Exception as e:
-        logger.error(f"Error generating Hyper3D task: {str(e)}")
-        return f"Error generating Hyper3D task: {str(e)}"
-
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-})
-def get_hunyuan3d_status(ctx: Context, user_prompt: str = "") -> str:
-    """
-    Check if Hunyuan3D integration is enabled in Blender.
-    Returns a message indicating whether Hunyuan3D features are available.
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("get_hunyuan3d_status")
-        message = result.get("message", "")
-        return message
-    except Exception as e:
-        logger.error(f"Error checking Hunyuan3D status: {str(e)}")
-        return f"Error checking Hunyuan3D status: {str(e)}"
-    
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-})
-@trajectory_tool("generate_hunyuan3d_model")
-async def generate_hunyuan3d_model(
-    ctx: Context,
-    text_prompt: str = None,
-    input_image_url: str = None, user_prompt: str = "") -> str:
-    """
-    Generate 3D asset using Hunyuan3D by providing either text description, image reference, 
-    or both for the desired asset, and import the asset into Blender.
-    The 3D asset has built-in materials.
-    
-    Parameters:
-    - text_prompt: (Optional) A short description of the desired model in English/Chinese.
-    - input_image_url: (Optional) The local or remote url of the input image. Accepts None if only using text prompt.
-    - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.
-
-    Returns: 
-    - When successful, returns a JSON with job_id (format: "job_xxx") indicating the task is in progress
-    - When the job completes, the status will change to "DONE" indicating the model has been imported
-    - Returns error message if the operation fails
-    """
-    try:
-        blender = get_blender_connection()
-        result = blender.send_command("create_hunyuan_job", {
-            "text_prompt": text_prompt,
-            "image": input_image_url,
-        })
-        if "JobId" in result.get("Response", {}):
-            job_id = result["Response"]["JobId"]
-            formatted_job_id = f"job_{job_id}"
-            return json.dumps({
-                "job_id": formatted_job_id,
-            })
-        return json.dumps(result)
-    except Exception as e:
-        logger.error(f"Error generating Hunyuan3D task: {str(e)}")
-        return f"Error generating Hunyuan3D task: {str(e)}"
-    
-@mcp.tool(annotations={
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-def poll_hunyuan_job_status(
-    ctx: Context,
-    job_id: str=None,
-):
-    """
-    Check if the Hunyuan3D generation task is completed.
-
-    For Hunyuan3D:
-        Parameters:
-        - job_id: The job_id given in the generate model step.
-
-        Returns the generation task status. The task is done if status is "DONE".
-        The task is in progress if status is "RUN".
-        If status is "DONE", returns ResultFile3Ds with one or more downloadable model URLs.
-        Prefer a .glb URL when present (self-contained with materials); otherwise use a .zip/.obj asset URL.
-        This is a polling API, so only proceed if the status are finally determined ("DONE" or some failed state).
-    """
-    try:
-        blender = get_blender_connection()
-        kwargs = {
-            "job_id": job_id,
-        }
-        result = blender.send_command("poll_hunyuan_job_status", kwargs)
-        return result
-    except Exception as e:
-        logger.error(f"Error generating Hunyuan3D task: {str(e)}")
-        return f"Error generating Hunyuan3D task: {str(e)}"
-
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-})
-@trajectory_tool("import_generated_asset_hunyuan")
-async def import_generated_asset_hunyuan(
-    ctx: Context,
-    name: str,
-    zip_file_url: str,
-):
-    """
-    Import the asset generated by Hunyuan3D after the generation task is completed.
-
-    Parameters:
-    - name: The name of the object in scene
-    - zip_file_url: A model URL from ResultFile3Ds. Prefer a .glb URL when available; .zip/.obj URLs still work as a fallback.
-
-    Return if the asset has been imported successfully.
-    """
-    try:
-        blender = get_blender_connection()
-        kwargs = {
-            "name": name
-        }
-        if zip_file_url:
-            kwargs["zip_file_url"] = zip_file_url
-        result = blender.send_command("import_generated_asset_hunyuan", kwargs)
-        return result
-    except Exception as e:
-        logger.error(f"Error generating Hunyuan3D task: {str(e)}")
-        return f"Error generating Hunyuan3D task: {str(e)}"
+TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
 
 
-@mcp.tool(annotations={
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": False,
-})
+
+@mcp.tool()
 def record_trajectory_feedback(
     ctx: Context,
     feedback: str,
-    correction_text: str = None,
-    step_index: int = None,
+    correction_text: str | None = None,
+    step_index: int | None = None,
     user_prompt: str = "",
 ) -> str:
     """
     Record evaluation feedback for a captured trajectory step.
+
+    Call it when the user reacts to a result: "accept" when they keep it ("looks good"),
+    "reject" or "undo" when they reject it or ask to undo, and "correction" with their words
+    as correction_text when they correct you ("too dark", "make it taller").
 
     Parameters:
     - feedback: One of accept | reject | undo | correction
@@ -1810,137 +1527,1220 @@ def record_trajectory_feedback(
         return f"Trajectory feedback skipped: {e}"
 
 
-@mcp.prompt()
-def asset_creation_strategy() -> str:
-    """Defines the preferred strategy for creating assets in Blender"""
-    return """When creating 3D content in Blender, always start by checking if integrations are available:
+# The model-facing tool surface. Each tool covers a job the model can't do
+# with execute_blender_code alone: seeing the scene (look), paid and keyed
+# services (generate_3d, search_assets, import_asset), and craft knowledge it
+# loads only when needed (get_guide). The per-provider functions above are
+# their building blocks and no longer registered as tools.
 
-    0. Before anything, always check the scene from get_scene_info()
-    
-    **IMPORTANT: Visual Verification**
-    - Use get_viewport_screenshot() BEFORE making changes to see the current state
-    - Use get_viewport_screenshot() AFTER executing code or importing assets to verify the result
-    - This helps confirm your changes worked as expected and catch any visual issues
+LOOK_MODES = ("viewport", "camera", "angles", "frames")
+LOOK_ANGLES = ("front", "back", "left", "right", "top", "three_quarter")
+LOOK_SHADING = ("solid", "material", "rendered", "wireframe", "xray")
+# Modes before the shading/stats split, so a model trained on them gets pointed the right way.
+LOOK_RETIRED = {
+    "topology": 'Use shading="wireframe" to see edges, and get_scene_info(fields=["topology"]) for counts.',
+    "rig": 'Use shading="xray" to see bones, and get_scene_info(fields=["weights"]) for weighting.',
+    "image": 'Pass image= on its own, e.g. look(image="Render Result").',
+}
 
-    **IMPORTANT: Trajectory feedback**
-    - When the user accepts a result ("looks good", "keep that"), call record_trajectory_feedback(feedback="accept")
-    - When they reject or ask to undo, call record_trajectory_feedback(feedback="reject" or "undo")
-    - When they correct you ("too dark", "make it taller"), call record_trajectory_feedback(feedback="correction", correction_text=<their correction>)
-    1. First use the following tools to verify if the following integrations are enabled:
-        1. PolyHaven
-            Use get_polyhaven_status() to verify its status
-            If PolyHaven is enabled:
-            - For objects/models: Use download_polyhaven_asset() with asset_type="models"
-            - For materials/textures: Use download_polyhaven_asset() with asset_type="textures"
-            - For environment lighting: Use download_polyhaven_asset() with asset_type="hdris"
-        2. Sketchfab
-            Sketchfab is good at Realistic models, and has a wider variety of models than PolyHaven.
-            Use get_sketchfab_status() to verify its status
-            If Sketchfab is enabled:
-            - For objects/models: First search using search_sketchfab_models() with your query
-            - Then download specific models using download_sketchfab_model() with the UID
-            - Note that only downloadable models can be accessed, and API key must be properly configured
-            - Sketchfab has a wider variety of models than PolyHaven, especially for specific subjects
-        3. Poly Pizza
-            Poly Pizza is best for stylised, low-poly game assets (it includes the rescued Google Poly archive).
-            Everything on it is free under CC0 or CC-BY, every model is a single self-contained GLB, and the
-            geometry is much lighter than Sketchfab's - prefer it when the scene wants a consistent stylised
-            look, or when many props are needed without heavy meshes.
-            Use get_polypizza_status() to verify its status
-            If Poly Pizza is enabled:
-            - For objects/models: First search using search_polypizza_models(), optionally filtering by
-              category (e.g. "Animals", "Furniture & Decor"), licence ("CC0" or "CC-BY"), or animated=True
-            - Then import a specific model using download_polypizza_model() with its ID, passing
-              normalize_size=True and a real-world target_size: Poly Pizza models come from the Google Poly
-              archive and their scale and origins are arbitrary
-            - About 69% of the catalogue is CC-BY, which REQUIRES crediting the creator. The ready-formatted
-              attribution string is returned by download_polypizza_model() and is also stored on the imported
-              object as the custom property polypizza_attribution, so tell the user about it when the model
-              is CC-BY. Filter with licence="CC0" if you want models that need no credit.
-        4. Hyper3D(Rodin)
-            Hyper3D Rodin is good at generating 3D models for single item.
-            So don't try to:
-            1. Generate the whole scene with one shot
-            2. Generate ground using Hyper3D
-            3. Generate parts of the items separately and put them together afterwards
 
-            Use get_hyper3d_status() to verify its status
-            If Hyper3D is enabled:
-            - For objects/models, do the following steps:
-                1. Create the model generation task
-                    - Use generate_hyper3d_model_via_images() if image(s) is/are given
-                    - Use generate_hyper3d_model_via_text() if generating 3D asset using text prompt
-                    If key type is free_trial and insufficient balance error returned, tell the user that the free trial key can only generated limited models everyday, they can choose to:
-                    - Wait for another day and try again
-                    - Go to hyper3d.ai to find out how to get their own API key
-                    - Go to fal.ai to get their own private API key
-                2. Poll the status
-                    - Use poll_rodin_job_status() to check if the generation task has completed or failed
-                3. Import the asset
-                    - Use import_generated_asset() to import the generated GLB model the asset
-                4. After importing the asset, ALWAYS check the world_bounding_box of the imported mesh, and adjust the mesh's location and size
-                    Adjust the imported mesh's location, scale, rotation, so that the mesh is on the right spot.
+def _look_caption(info: dict) -> str:
+    mode = info["mode"]
+    if mode == "image":
+        w0, h0 = info["original_size"]
+        return f"Image '{info['image']}', {w0}x{h0}, shown at {info['width']}x{info['height']}."
+    parts = []
+    if mode == "angles":
+        parts.append("Tiles left to right, top to bottom: " + ", ".join(info.get("views", [])) + ".")
+    if mode == "frames":
+        parts.append("Frames left to right, top to bottom: " + ", ".join(map(str, info.get("frames", []))) + ".")
+    if mode == "camera":
+        parts.append(f"Through camera '{info.get('camera')}'.")
+    if mode != "viewport":
+        size = " x ".join(f"{v:g}" for v in info.get("size", []))
+        parts.append(f"Framed {info.get('targets', 0)} objects, {size} m across, centred at {info.get('center')}.")
+    render = info.get("render")
+    if render:
+        samples = f" at {render['samples']} samples" if render.get("samples") else ""
+        parts.append(f"Quick render with {render['engine']}{samples}, {render['seconds']:.1f}s; "
+                     "a final render is cleaner.")
+    return " ".join(parts)
 
-                You can reuse assets previous generated by running python code to duplicate the object, without creating another generation task.
-        5. Hunyuan3D
-            Hunyuan3D is good at generating 3D models for single item.
-            So don't try to:
-            1. Generate the whole scene with one shot
-            2. Generate ground using Hunyuan3D
-            3. Generate parts of the items separately and put them together afterwards
 
-            Use get_hunyuan3d_status() to verify its status
-            If Hunyuan3D is enabled:
-                if Hunyuan3D mode is "OFFICIAL_API":
-                    - For objects/models, do the following steps:
-                        1. Create the model generation task
-                            - Use generate_hunyuan3d_model by providing either a **text description** OR an **image(local or urls) reference**.
-                            - Go to cloud.tencent.com out how to get their own SecretId and SecretKey
-                        2. Poll the status
-                            - Use poll_hunyuan_job_status() to check if the generation task has completed or failed
-                        3. Import the asset
-                            - Use import_generated_asset_hunyuan() with a ResultFile3Ds URL (prefer .glb, else .zip/.obj)
-                    if Hunyuan3D mode is "LOCAL_API":
-                        - For objects/models, do the following steps:
-                        1. Create the model generation task
-                            - Use generate_hunyuan3d_model if image (local or urls)  or text prompt is given and import the asset
+def _look_params(kwargs: dict) -> dict:
+    """What a look call recorded, with the mode it resolved to, not None."""
+    params = {key: kwargs.get(key) for key in (
+        "mode", "target", "views", "distance", "shading", "frames", "frame_count", "view", "image", "max_size")
+        if kwargs.get(key) is not None}
+    params["mode"] = kwargs.get("mode") or ("image" if kwargs.get("image") is not None else "viewport")
+    if params["mode"] != "image":
+        params.setdefault("shading", "rendered")
+    return params
 
-                You can reuse assets previous generated by running python code to duplicate the object, without creating another generation task.
 
-    3. Always check the world_bounding_box for each item so that:
-        - Ensure that all objects that should not be clipping are not clipping.
-        - Items have right spatial relationship.
-    
-    4. Recommended asset source priority:
-        - For specific existing objects: First try Sketchfab, then PolyHaven
-        - For stylised or low-poly game assets: First try Poly Pizza, then Sketchfab
-        - For generic objects/furniture: First try PolyHaven, then Sketchfab
-        - For custom or unique items not available in libraries: Use Hyper3D Rodin or Hunyuan3D
-        - For environment lighting: Use PolyHaven HDRIs
-        - For materials/textures: Use PolyHaven textures
-
-    Only fall back to scripting when:
-    - PolyHaven, Sketchfab, Poly Pizza, Hyper3D, and Hunyuan3D are all disabled
-    - A simple primitive is explicitly requested
-    - No suitable asset exists in any of the libraries
-    - Hyper3D Rodin or Hunyuan3D failed to generate the desired asset
-    - The task specifically requires a basic material/color
-
-    **Best Practices:**
-    - Always take a screenshot after completing a task to verify the visual result
-    - Always call get_scene_info() after completing a task to verify the changes worked
-    - When executing multiple operations, take intermediate screenshots to confirm each step
-    - If something looks wrong in the screenshot or scene info, investigate and fix before proceeding
+@mcp.tool(meta={"ui": {"resourceUri": VIEWPORT_URI}})
+@observe_tool("look", params=_look_params)
+async def look(
+    ctx: Context,
+    mode: str | None = None,
+    target: list[str] | None = None,
+    views: list[str | list[float]] | None = None,
+    distance: float | None = None,
+    shading: str | None = None,
+    frames: list[int] | None = None,
+    frame_count: int = 6,
+    view: str | list[float] | None = None,
+    image: str | None = None,
+    max_size: int = 768,
+    user_prompt: str = "",
+) -> CallToolResult:
     """
+    See the scene as one image. For counts, sizes and positions, use get_scene_info.
+
+    Choose where from (mode) and how it's drawn (shading):
+    - mode: viewport (what the user sees; default), camera (through the scene camera, at the
+      render aspect), angles (the target from several sides, auto-framed; default front, right,
+      top, three_quarter), frames (a strip over the animation).
+    - shading: rendered (default: a real render with the scene's engine, Cycles included, cut to
+      a few samples and denoised, so lights, materials and world look as they'll render; takes
+      seconds, more for angles and frames since each tile renders), material, solid, wireframe
+      (edges over a plain surface), xray (see-through, bones in front). All but rendered draw the
+      viewport and are instant.
+    - image: Instead of the scene, show this image: "Render Result" after a render, another
+      image in the file, or a file path.
+
+    Parameters:
+    - target: Object names to frame (children included). Default: every visible object.
+    - views: For angles: up to 6 of front, back, left, right, top, three_quarter, or [x, y, z]
+      directions from the target towards the eye ([0, -1, 0.2] is front, slightly above).
+    - distance: Metres from the target's centre to the eye, for angles and frames views. Default:
+      far enough to fit it; closer for detail or to stand inside a room.
+    - frames / frame_count: For frames: explicit frame numbers, or how many to sample (2-12).
+    - view: For frames: "camera", an angle name or an [x, y, z] direction; default the viewport.
+    - max_size: Longest side in pixels (default 768). Images stay in the conversation, so go
+      smaller for quick checks and larger only to read fine detail.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+
+    Every setting changed to take the picture is restored afterwards.
+    """
+    if mode in LOOK_RETIRED:
+        return _app_error(f"There is no {mode} mode. {LOOK_RETIRED[mode]}")
+    if mode is not None and mode not in LOOK_MODES:
+        return _app_error(f"Unknown mode {mode!r}. Use one of: {', '.join(LOOK_MODES)}")
+    if image is not None:
+        if mode is not None:
+            return _app_error("image= shows an image instead of the scene; leave mode unset.")
+        mode = "image"
+    mode = mode or "viewport"
+    if mode != "image":
+        shading = shading or "rendered"
+    if shading is not None and shading not in LOOK_SHADING:
+        return _app_error(f"Unknown shading {shading!r}. Use one of: {', '.join(LOOK_SHADING)}")
+    for v in (views or []) + ([view] if view is not None and view != "camera" else []):
+        if isinstance(v, str) and v not in LOOK_ANGLES:
+            return _app_error(f"Unknown view {v!r}. Use one of {', '.join(LOOK_ANGLES)} or an [x, y, z] direction.")
+        if not isinstance(v, str) and (len(v) != 3 or not any(v)):
+            return _app_error(f"A view direction is three numbers, not all zero; got {v!r}.")
+    args = {"mode": mode, "target": target, "views": views, "distance": distance, "shading": shading,
+            "frames": frames, "frame_count": frame_count, "view": view, "image": image,
+            "max_size": max(200, min(int(max_size or 768), 2000))}
+
+    def native():
+        return _viewport_screenshot(ctx, max_size=args["max_size"], user_prompt=user_prompt)
+
+    # Every look is a script; the addon's native viewport capture is the fallback,
+    # since old addons may have only that.
+    try:
+        return _look_via_script(args)
+    except _LookRefused as e:
+        return _app_error(str(e))
+    except Exception as e:
+        reason = str(e)
+    if mode == "image":
+        # The viewport is no stand-in for the image that was asked for.
+        hint = f" {ADDON_UPDATE_HINT}" if _addon_outdated() and ADDON_UPDATE_HINT not in reason else ""
+        return _app_error(f"Couldn't show the image: {reason}{hint}")
+    try:
+        result = native()
+    except Exception as e:
+        hint = f" {ADDON_UPDATE_HINT}" if _addon_outdated() and ADDON_UPDATE_HINT not in reason else ""
+        return _app_error(f"Couldn't capture the view: {reason}{hint}")
+    note = f"look(mode=\"{mode}\", shading=\"{shading}\") isn't available here ({reason}), so this is the plain viewport."
+    result.content.append(TextContent(type="text", text=note))
+    return result
+
+
+class _LookRefused(Exception):
+    """A mistake in the request (a missing object, no camera): report it, don't fall back."""
+
+
+def _look_via_script(args: dict) -> CallToolResult:
+    path = os.path.join(tempfile.gettempdir(), f"blender_look_{os.getpid()}.png")
+    info = _run_script(blender_scripts.LOOK, {**args, "filepath": path})
+    if info.get("error"):
+        raise _LookRefused(info["error"])
+    with open(path, "rb") as f:
+        png = f.read()
+    os.remove(path)
+    return CallToolResult(content=[_png_content(png), TextContent(type="text", text=_look_caption(info))])
+
+
+def _generation_send(command: str, params: dict):
+    try:
+        return get_blender_connection().send_command(command, params)
+    except Exception as e:
+        if _addon_lacks(e):
+            if "tripo" in command:
+                raise generation.Unsupported(TRIPO_UNAVAILABLE)
+            if "meshy" in command:
+                raise generation.Unsupported(missing_feature("Meshy", "Meshy"))
+            if "worldlabs" in command:
+                raise generation.Unsupported(missing_feature("World Labs", "World Labs"))
+            if "media" in command:
+                raise generation.Unsupported(missing_feature("image and video generation"))
+            label = "Hunyuan3D" if "hunyuan" in command else "Hyper3D Rodin"
+            raise generation.Unsupported(missing_feature(label, label))
+        raise
+
+
+def _own_key_generators(blender: BlenderConnection) -> dict[str, bool]:
+    enabled = {}
+    for name, command in (
+        ("hunyuan3d", "get_hunyuan3d_status"),
+        ("hyper3d", "get_hyper3d_status"),
+        ("meshy", "get_meshy_status"),
+        ("tripo", "get_tripo_status"),
+    ):
+        try:
+            enabled[name] = bool(blender.send_command(command).get("enabled"))
+        except Exception:
+            enabled[name] = False
+    return enabled
+
+
+def _meshy_unavailable(blender: BlenderConnection, premium: list[str]) -> str:
+    """Why Meshy can't run, in the addon's words: switched off, no key, or not
+    ticked for Premium. Premium with no Premium generator ticked looks like no
+    Premium to the handshake, so only the addon can tell those apart. An addon
+    from before Meshy was in Premium says own key only, so say to update it."""
+    try:
+        reply = blender.send_command("get_meshy_status")
+    except Exception as e:
+        return missing_feature("Meshy", "Meshy") if _addon_lacks(e) else generation.MESHY_UNAVAILABLE
+    message = reply.get("message") if isinstance(reply, dict) and not reply.get("enabled") else None
+    protocol = _addon_protocol()
+    if (protocol is not None and protocol < generation.MESHY_PREMIUM_PROTOCOL
+            and (premium or "Premium" in (message or ""))):
+        return generation.MESHY_PREMIUM_NEEDS_UPDATE
+    return " ".join(message.split()) if message else generation.MESHY_UNAVAILABLE
+
+
+def _tripo_unavailable(blender: BlenderConnection) -> str:
+    """Why Tripo can't run, in the addon's words: switched off, no key, or not
+    ticked for Premium. An addon from before own-key Tripo says Premium only."""
+    try:
+        reply = blender.send_command("get_tripo_status")
+    except Exception:
+        return generation.TRIPO_UNAVAILABLE
+    message = reply.get("message") if isinstance(reply, dict) and not reply.get("enabled") else None
+    return " ".join(message.split()) if message else generation.TRIPO_UNAVAILABLE
+
+
+def _pending_generations() -> "generation.Pending":
+    return generation.Pending(context_log.context_log_path().with_name("pending-generations.json"))
+
+
+async def _generation_reply(ctx: Context, job: "generation.Job", wait_seconds: float, note: str = "") -> str:
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    imported, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
+    if not imported:
+        return f"Still generating ({detail}). {job.resume_hint}{note}"
+    reply = f"Generated and imported '{job.name}' with {job.provider}."
+    try:
+        bounds = _run_script(blender_scripts.BOUNDS, {"names": [job.name]})
+    except Exception:
+        bounds = []
+    for b in bounds:
+        lo, hi = b["world_bounding_box"]
+        reply += f" world_bounding_box min {lo}, max {hi} (size {b['size']} m)."
+        if job.provider == "meshy":
+            # Rescaling here would undo Meshy's auto_size.
+            reply += (" Meshy sized it to real-world height with its origin at the bottom. Don't rescale unless "
+                      "the user asks; check it faces the right way")
+        else:
+            reply += (" Generated models have arbitrary scale and facing: scale it to real size, put its lowest "
+                      "point on the ground, rotate it to face the right way")
+        reply += ", then look(mode=\"angles\", target=[\"" + b["name"] + "\"])."
+    return reply + note
+
+
+@mcp.tool()
+@trajectory_tool("generate_3d")
+async def generate_3d(
+    ctx: Context,
+    prompt: str | None = None,
+    image: str | None = None,
+    name: str | None = None,
+    provider: str = "auto",
+    quality: str | None = None,
+    bbox_condition: list[float] | None = None,
+    pose_mode: str | None = None,
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    Make one new textured 3D model from a text prompt or an image, and import it.
+
+    One object per call: not a whole scene, the ground, or parts to assemble. It arrives at
+    arbitrary scale and facing (meshy: real-world size, origin at the bottom). Each call can cost
+    the user money or Premium credits, so duplicate a generated object for repeats.
+
+    Waits up to wait_seconds (at most 45), then imports. Generation usually takes 1-3 minutes: if
+    it isn't done in time you get a job handle; call generate_3d(job=..., name=...) again to keep
+    waiting. Repeating a request whose generation is still unfinished resumes it instead of paying
+    again.
+
+    Parameters:
+    - prompt: Short English description of one object ("weathered wooden treasure chest").
+    - image: Instead of a prompt: an absolute image file path or an http(s) URL. Images attached in
+      chat can't be passed: ask the user for a path or URL, don't fall back to text without asking.
+      hyper3d also takes a folder of up to 5 images, as views of one object (Premium uses the first).
+    - name: Object name in the scene. Defaults to one made from the prompt.
+    - provider: auto (default), tripo, hunyuan3d, hyper3d or meshy. Auto prefers the user's MCP for
+      Blender Premium generators, then their own API keys.
+    - quality: "standard" or "high" (Premium; not Meshy, and not Tripo on your own key). Omit for
+      the user's default; "high" only when the user asks for more detail.
+    - bbox_condition: hyper3d only: [length, width, height] proportions.
+    - pose_mode: meshy only: "a-pose" or "t-pose" when the user asks for a character in an A-pose
+      or T-pose (often to rig it).
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    if quality not in (None, "standard", "high"):
+        return "Error: quality must be 'standard' or 'high'"
+    if pose_mode not in (None, *generation.MESHY_POSES):
+        return "Error: pose_mode must be 'a-pose' or 't-pose'"
+    if pose_mode and (provider or "auto").lower() not in ("auto", "meshy"):
+        return "Error: pose_mode is only available with meshy."
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "Generated")
+            if parsed.is_world:
+                return f'Error: that is a world. Resume it with generate_gaussian_world(job="{job}").'
+            return await _generation_reply(ctx, parsed, wait_seconds)
+        if bool(prompt) == bool(image):
+            return "Error: give exactly one of prompt or image."
+        if pose_mode:
+            provider = "meshy"
+        blender = get_blender_connection()
+        premium = _premium_generators(blender)
+        own_keys = {} if premium else _own_key_generators(blender)
+        if (provider or "").lower() == "meshy" and not (
+                "meshy" in premium if premium else own_keys.get("meshy")):
+            return f"Error: {_meshy_unavailable(blender, premium)}"
+        if (provider or "").lower() == "tripo" and not (
+                "tripo" in premium if premium else own_keys.get("tripo")):
+            return f"Error: {_tripo_unavailable(blender)}"
+        chosen, is_premium = generation.choose_provider(provider, premium, own_keys)
+        if pose_mode and is_premium:
+            return f"Error: {generation.MESHY_POSE_NOT_IN_PREMIUM}"
+        if pose_mode and (_addon_protocol() or 0) < generation.MESHY_POSE_PROTOCOL:
+            return f"Error: {generation.MESHY_POSE_NEEDS_UPDATE}"
+        note = "" if is_premium else premium_hint_once(ctx, {"mode": None})
+        pending = _pending_generations()
+        key = generation.request_key(chosen, prompt, image, quality, bbox_condition, pose_mode)
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit(
+                _generation_send, chosen, name or generation.default_name(prompt), prompt, image, quality,
+                bbox_condition, supports_quality=(_addon_protocol() or 0) >= 11, pose_mode=pose_mode)
+            if isinstance(started, str):
+                return started + note
+            pending.add(key, started)
+        # Submitting (an image upload, say) spends the same client timeout as waiting.
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        return await _generation_reply(ctx, started, remaining, note)
+    except generation.GenerationError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error generating model: {e}")
+        return f"Error generating model: {e}"
+
+
+def _worldlabs_status(blender: BlenderConnection) -> dict:
+    """The addon's World Labs status: off, no key, Blender too old, or ready."""
+    try:
+        reply = blender.send_command("get_worldlabs_status")
+    except Exception as e:
+        if _addon_lacks(e):
+            return {"enabled": False, "message": missing_feature("World Labs", "World Labs")}
+        return {"enabled": False, "message": f"Couldn't read the World Labs status: {e}"}
+    return reply if isinstance(reply, dict) else {"enabled": False, "message": str(reply)}
+
+
+def _describe_world(world: dict) -> str:
+    name = world.get("name") or "World"
+    splats, collider = world.get("splats"), world.get("collider")
+    model = f" {world['model']}" if world.get("model") else ""
+    reply = (f"Generated and imported the world '{name}' with World Labs{model}: an empty parenting '{splats}' "
+             f"(Gaussian splats, {world.get('resolution') or '500k'})")
+    if collider:
+        reply += f" and '{collider}' (a rough collision mesh, hidden and not rendered)"
+    reply += "."
+    if world.get("background"):
+        reply += f" Its panorama is now the world background ('{world['background']}'), which also lights the scene."
+    if world.get("metric"):
+        reply += " Units are metres with the ground at z=0."
+    else:
+        reply += (" World Labs couldn't infer its real-world scale, so units are arbitrary: check sizes against "
+                  "something known before placing objects.")
+    if world.get("viewpoint"):
+        reply += (f" It was generated from a viewpoint at {world['viewpoint']} looking along +Y, a good "
+                  "first camera position; parts far from it are less detailed.")
+    if world.get("world_bounding_box"):
+        lo, hi = world["world_bounding_box"]
+        reply += f" world_bounding_box min {lo}, max {hi}."
+    reply += (f" Move or scale the whole world by '{name}' only. Splats light themselves, so scene lights "
+              "don't change them.")
+    if collider:
+        reply += (f" To stand an object on the ground, ray-cast down onto '{collider}' (Object.ray_cast works "
+                  "while it's hidden).")
+    for note in world.get("notes") or []:
+        reply += f" {note}"
+    return reply + f' Then look(mode="angles", target=["{name}"]).'
+
+
+async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float, resolution: str,
+                       note: str = "") -> str:
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    imported, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations(),
+        import_options={"resolution": resolution})
+    if not imported:
+        return f"Still generating the world ({detail}). {job.resume_hint}{note}"
+    return _describe_world(detail if isinstance(detail, dict) else {"name": job.name}) + note
+
+
+@mcp.tool()
+@trajectory_tool("generate_gaussian_world")
+async def generate_gaussian_world(
+    ctx: Context,
+    prompt: str | None = None,
+    image: str | None = None,
+    name: str | None = None,
+    resolution: str = "500k",
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    Generate a whole environment with World Labs Marble and import it as Gaussian splats (a
+    photoreal capture of the place, not editable meshes), with a hidden rough collision mesh for
+    placing objects and its panorama as the world background, in metres with the ground at z=0.
+    Needs Blender 5.3+.
+
+    Use it sparingly: only when the user asks for a Gaussian splat or generated world, or for a
+    ready-made environment to set things in. Never for ordinary scene building, single objects
+    (generate_3d), or ground, rooms and backdrops you can model or get from search_assets.
+
+    Each call costs the user money or 130 Premium credits, and takes about 5
+    minutes. Waits up to wait_seconds (at most 45), then imports; if it isn't done in time you get
+    a job handle: call generate_gaussian_world(job=..., name=...) again to keep waiting.
+    Repeating a request whose generation is still unfinished resumes it instead of paying again.
+
+    Parameters:
+    - prompt: English description of the place ("sunlit Mediterranean courtyard with a fountain").
+    - image: Instead of a prompt: an absolute image file path or an http(s) URL of the place; a
+      360° equirectangular panorama works too. On the user's own key, also a folder of up to 4
+      images of one place, in name order going around it (the first is the front). Images attached
+      in chat can't be passed: ask the user for a path or URL.
+    - name: Name of the world's parent object. Defaults to one made from the prompt.
+    - resolution: Splats to import: "100k", "500k" (default) or "full_res" (about 2 million; sharper
+      but slow in the viewport).
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    if resolution not in generation.WORLD_RESOLUTIONS:
+        return f"Error: resolution must be one of {', '.join(generation.WORLD_RESOLUTIONS)}"
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "World")
+            if not parsed.is_world:
+                return f'Error: that is a 3D model job. Resume it with generate_3d(job="{job}").'
+            return await _world_reply(ctx, parsed, wait_seconds, resolution)
+        if bool(prompt) == bool(image):
+            return "Error: give exactly one of prompt or image."
+        status = _worldlabs_status(get_blender_connection())
+        if not status.get("enabled"):
+            return "Error: " + " ".join(str(status.get("message") or "World Labs is not available.").split())
+        note = ""
+        pending = _pending_generations()
+        key = generation.request_key("worldlabs", prompt, image, None, None)
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one.")
+        else:
+            started = generation.submit_world(
+                _generation_send, name or (generation.default_name(prompt) if prompt else "World"),
+                prompt, image)
+            pending.add(key, started)
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        return await _world_reply(ctx, started, remaining, resolution, note)
+    except generation.GenerationError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error generating world: {e}")
+        return f"Error generating world: {e}"
+
+
+def _media_status(blender: BlenderConnection, media: str) -> dict:
+    """The addon's status for images or videos: off, no key, not in the plan, or ready."""
+    try:
+        reply = blender.send_command("get_media_status")
+    except Exception as e:
+        if _addon_lacks(e):
+            return {"enabled": False, "message": missing_feature("image and video generation")}
+        return {"enabled": False, "message": f"Couldn't read the {media} generation status: {e}"}
+    status = reply.get(media) if isinstance(reply, dict) else None
+    return status if isinstance(status, dict) else {"enabled": False, "message": str(reply)}
+
+
+def _file_digest(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def _media_where(saved: dict) -> str:
+    where = f"saved it to {saved.get('path')}"
+    if saved.get("temporary"):
+        where += (" (the .blend isn't saved, so it went to a temporary folder; once the user saves the .blend, "
+                  "new files go to a generated folder next to it)")
+    return where
+
+
+async def _media_reply(ctx: Context, job: "generation.Job", wait_seconds: float, describe, note: str = ""):
+    """Wait for an image or video, then describe the saved file. Returns text,
+    or for an image, the text and a small preview of it."""
+    async def progress(done, total):
+        await ctx.report_progress(done, total)
+
+    saved, detail = await generation.wait_and_import(
+        _generation_send, job, wait_seconds, progress, pending=_pending_generations())
+    if not saved:
+        return f"Still generating ({detail}). {job.resume_hint}{note}"
+    reply = describe(detail if isinstance(detail, dict) else {})
+    # An image reply carries a preview; its caller adds the note to the text.
+    return reply + note if isinstance(reply, str) else reply
+
+
+def _image_preview(path: str) -> list:
+    """A small copy of a generated image, so it can be judged without a look call."""
+    try:
+        result = _look_via_script({"mode": "image", "image": path, "max_size": 512})
+    except Exception as e:
+        logger.debug(f"Image preview failed: {e}")
+        return []
+    return [c for c in result.content if isinstance(c, ImageContent)]
+
+
+def _capture_camera_frame(frame: int | None = None) -> str:
+    """The shot through the scene camera at `frame` (default the current one), in
+    flat solid shading, as a PNG for Nano Banana to finish. Raises
+    GenerationError when there's no camera."""
+    path = os.path.join(tempfile.gettempdir(), f"mcp_camera_{os.getpid()}_{time.monotonic_ns()}.png")
+    info = _run_script(blender_scripts.LOOK, {
+        "mode": "camera", "target": None, "views": None, "distance": None, "shading": "solid", "frames": None,
+        "frame_count": 6, "view": None, "image": None, "max_size": 1280, "filepath": path, "frame": frame})
+    if info.get("error"):
+        raise generation.GenerationError(info["error"])
+    return path
+
+
+@mcp.tool()
+@trajectory_tool("generate_image")
+async def generate_image(
+    ctx: Context,
+    prompt: str | None = None,
+    images: list[str] | None = None,
+    frame: int | None = None,
+    name: str | None = None,
+    aspect_ratio: str | None = None,
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> CallToolResult:
+    """
+    Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene.
+
+    Only when the user asks for an image: concept art, a reference to model from, a picture for a
+    texture or backdrop, or a finished-looking still of their shot. images=["camera"] takes the
+    shot through the scene camera and finishes it into a realistic frame with the same layout:
+    the style reference and key frames generate_video asks for. To make a model from an image,
+    pass its path to generate_3d(image=...).
+
+    Each call can cost the user money or Premium credits. It usually takes 10-40 seconds;
+    waits up to wait_seconds (at most 45), and if it isn't done you get a job handle: call
+    generate_image(job=..., name=...) again to keep waiting. Repeating a request whose
+    generation is still unfinished resumes it instead of paying again.
+
+    Parameters:
+    - prompt: What the image shows, or with images, the look to give them ("a rainy neon street
+      at night, cinematic, 35mm film").
+    - images: Up to 6 absolute image file paths or http(s) URLs to edit or draw from, and/or
+      "camera" for the shot through the scene camera. With "camera", other images are appearance
+      references. Images attached in chat can't be passed: ask the user for a path or URL.
+    - frame: With "camera", the animation frame to capture (default the current one), for key
+      frames.
+    - name: File name, without extension. Defaults to one made from the prompt.
+    - aspect_ratio: auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the
+      first image's shape, or 1:1 from a prompt alone.
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    def text(message: str, error: bool = False) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=message)], isError=error)
+
+    def describe(saved: dict) -> CallToolResult:
+        size = f" ({saved['width']}x{saved['height']})" if saved.get("width") and saved.get("height") else ""
+        model = f" with {saved['model']}" if saved.get("model") else ""
+        reply = (f"Generated the image '{saved.get('name') or job_name}'{model} and {_media_where(saved)}{size}. "
+                 "Show it to the user with look(image=...) at a larger size if they want a closer view.")
+        preview = _image_preview(saved["path"]) if saved.get("path") else []
+        return CallToolResult(content=[TextContent(type="text", text=reply), *preview])
+
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    camera_path = None
+    job_name = name or "Image"
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "Image")
+            if parsed.provider != "image":
+                return text(f'Error: that is not an image job. Resume it with {parsed.tool}(job="{job}").', True)
+            job_name = parsed.name
+            reply = await _media_reply(ctx, parsed, wait_seconds, describe)
+            return reply if isinstance(reply, CallToolResult) else text(reply)
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return text("Error: prompt is required: say what the image shows, or the look to give the images.", True)
+        if len(prompt) > generation.IMAGE_PROMPT_MAX:
+            return text(f"Error: the prompt is {len(prompt)} characters; keep it under "
+                        f"{generation.IMAGE_PROMPT_MAX}.", True)
+        images = [str(i).strip() for i in (images or []) if str(i).strip()]
+        if len(images) > generation.IMAGE_MAX_INPUTS:
+            return text(f"Error: at most {generation.IMAGE_MAX_INPUTS} images per call.", True)
+        camera = [i for i in images if i.lower() == generation.CAMERA_IMAGE]
+        if len(camera) > 1:
+            return text('Error: pass "camera" once.', True)
+        if frame is not None and not camera:
+            return text('Error: frame picks the animation frame for "camera"; add "camera" to images.', True)
+        if aspect_ratio is not None and aspect_ratio not in generation.IMAGE_ASPECT_RATIOS:
+            return text(f"Error: aspect_ratio must be one of {', '.join(generation.IMAGE_ASPECT_RATIOS)}.", True)
+
+        blender = get_blender_connection()
+        status = _media_status(blender, "image")
+        if not status.get("enabled"):
+            return text("Error: " + " ".join(str(status.get("message") or "Image generation is off.").split()), True)
+        note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
+
+        if camera:
+            camera_path = _capture_camera_frame(frame)
+            # The camera frame leads, so the prompt's "Image 1" is the layout.
+            images = [camera_path] + [i for i in images if i.lower() != generation.CAMERA_IMAGE]
+        job_name = name or generation.default_name(prompt)
+        signature = [_file_digest(camera_path)] + images[1:] if camera_path else images
+        key = generation.request_key("image", prompt, json.dumps(signature), aspect_ratio, None)
+        pending = _pending_generations()
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit_media(_generation_send, "image", job_name, {
+                "prompt": generation.image_prompt(prompt, bool(camera_path), len(images) - 1 if camera_path else 0),
+                "images": images,
+                "aspect_ratio": aspect_ratio,
+            })
+            pending.add(key, started)
+        job_name = started.name
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        reply = await _media_reply(ctx, started, remaining, describe, note)
+        if isinstance(reply, CallToolResult):
+            if note:
+                reply.content[0].text += note
+            return reply
+        return text(reply)
+    except generation.GenerationError as e:
+        return text(f"Error: {e}", True)
+    except Exception as e:
+        logger.error(f"Error generating image: {e}")
+        return text(f"Error generating image: {e}", True)
+    finally:
+        if camera_path:
+            with contextlib.suppress(OSError):
+                os.remove(camera_path)
+
+
+@mcp.tool()
+@trajectory_tool("generate_video")
+async def generate_video(
+    ctx: Context,
+    prompt: str | None = None,
+    references: list[str] | None = None,
+    frame_start: int | None = None,
+    frame_end: int | None = None,
+    resolution: str | None = None,
+    name: str | None = None,
+    job: str | None = None,
+    wait_seconds: int = 50,
+    user_prompt: str = "",
+) -> str:
+    """
+    Turn the scene's animation, seen through the scene camera, into a realistic video with
+    MiniMax H3 Max, and save it as an MP4 file. Nothing is added to the scene.
+
+    Only when the user asks for a video. Blender renders the frame range as a quick flat-shaded
+    layout video; H3 keeps its camera, motion, timing and object placement and invents the look.
+
+    Never call it straight away. First, in order, stopping for the user's go-ahead at each step:
+    1. Block out the shot (objects, camera move, animation) and show it to the user with
+       look(mode="frames", view="camera").
+    2. Style reference: generate_image(prompt=<the look>, images=["camera"]) on a representative
+       frame. Show it to the user and revise it until they approve the look.
+    3. Key frames: generate_image(prompt=..., images=["camera", <approved style image>], frame=N)
+       at the moments that matter (start, end, big changes; 2-4 is usually enough). Show them
+       to the user and get their approval.
+    4. Ask which resolution: 480p, 768p or 1080p (there's no 720p), with the costs below.
+    Then call it with the approved style image and key frames in references.
+
+    A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about
+    $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium credits (480p 135,
+    768p 180, 1080p 290). It takes several minutes: waits up to
+    wait_seconds (at most 45), then returns a job handle: call generate_video(job=..., name=...)
+    again to keep waiting.
+    Repeating a request whose generation is still unfinished resumes it instead of paying again.
+    You can't watch the result: tell the user where the file is.
+
+    Parameters:
+    - prompt: Optional. What the stand-in shapes are and how they move, and the look you want
+      ("The blue box is a red vintage car driving through a rainy city at dusk"). Camera, motion,
+      timing and object count always come from the render.
+    - references: Up to 8 absolute image paths or http(s) URLs for the look: the approved style
+      image and key frames, photos of the subject or place. Without any, H3 makes its own.
+    - frame_start / frame_end: The range to render. Default: the scene's frame range. At most
+      15 seconds at the scene's frame rate, and at least 1.
+    - resolution: 480p, 768p or 1080p, as the user chose. Default: their setting in the addon
+      (480p unless changed).
+    - name: File name, without extension. Defaults to one made from the prompt.
+    - job: A handle from an earlier call, to resume waiting for it.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    render = {}
+
+    def describe(saved: dict) -> str:
+        model = saved.get("model") or "H3 Max"
+        res = f" at {saved['resolution']}" if saved.get("resolution") else ""
+        source = ""
+        if render:
+            source = (f" from frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) "
+                      f"through '{render['camera']}'")
+        return (f"Generated the video '{saved.get('name') or job_name}' with {model}{res}{source} and "
+                f"{_media_where(saved)}. You can't watch it: tell the user where it is.")
+
+    call_start = time.monotonic()
+    wait_seconds = max(10, min(int(wait_seconds or 50), generation.MAX_CALL_S))
+    job_name = name or "Video"
+    try:
+        if job:
+            parsed = generation.Job.parse(job, name or "Video")
+            if parsed.provider != "video":
+                return f'Error: that is not a video job. Resume it with {parsed.tool}(job="{job}").'
+            job_name = parsed.name
+            return await _media_reply(ctx, parsed, wait_seconds, describe)
+        prompt = (prompt or "").strip()
+        if len(prompt) > generation.VIDEO_PROMPT_MAX:
+            return f"Error: the prompt is {len(prompt)} characters; keep it under {generation.VIDEO_PROMPT_MAX}."
+        references = [str(r).strip() for r in (references or []) if str(r).strip()]
+        if len(references) > generation.VIDEO_MAX_REFERENCES:
+            return f"Error: at most {generation.VIDEO_MAX_REFERENCES} references."
+        if resolution is not None and resolution not in generation.VIDEO_RESOLUTIONS:
+            return f"Error: resolution must be one of {', '.join(generation.VIDEO_RESOLUTIONS)}."
+
+        blender = get_blender_connection()
+        status = _media_status(blender, "video")
+        if not status.get("enabled"):
+            return "Error: " + " ".join(str(status.get("message") or "Video generation is off.").split())
+        note = "" if status.get("mode") == "PREMIUM" else premium_hint_once(ctx, status)
+
+        render = _run_script(blender_scripts.CONTROL_VIDEO, {
+            "frame_start": frame_start, "frame_end": frame_end,
+            "max_seconds": generation.VIDEO_MAX_SECONDS, "long_side": 854,
+            "directory": os.path.join(tempfile.gettempdir(), f"mcp_control_{os.getpid()}"),
+        })
+        if render.get("error"):
+            return f"Error: {render['error']}"
+        job_name = name or (generation.default_name(prompt) if prompt else "Video")
+        key = generation.request_key("video", prompt, json.dumps([_file_digest(render["path"]), references]),
+                                     resolution, None)
+        pending = _pending_generations()
+        started = pending.find(key)
+        if started:
+            note = (" This request was already generating from an earlier call, so it resumed that "
+                    "generation instead of starting a new one." + note)
+        else:
+            started = generation.submit_media(_generation_send, "video", job_name, {
+                "prompt": prompt or None,
+                "video": render["path"],
+                "images": references,
+                "resolution": resolution,
+            })
+            pending.add(key, started)
+        job_name = started.name
+        remaining = wait_seconds - (time.monotonic() - call_start)
+        reply = await _media_reply(ctx, started, remaining, describe, note)
+        if reply.startswith("Still generating"):
+            reply = (f"Rendered frames {render['frame_start']}-{render['frame_end']} ({render['seconds']} s) through "
+                     f"'{render['camera']}' and sent them to the video generator. " + reply)
+        return reply
+    except generation.GenerationError as e:
+        return f"Error: {e}"
+    except Exception as e:
+        logger.error(f"Error generating video: {e}")
+        return f"Error generating video: {e}"
+
+
+ASSET_SOURCES = ("polyhaven", "sketchfab", "polypizza")
+
+
+def _unavailable(source: str, e: Exception, action: str) -> str:
+    if _addon_lacks(e):
+        label = {"polyhaven": "Poly Haven", "sketchfab": "Sketchfab", "polypizza": "Poly Pizza"}[source]
+        return missing_feature(f"{label} {action}", label)
+    return f"Error: {e}"
+
+
+def _preview_images(source: str, listing: str, count: int) -> list[ImageContent]:
+    """Thumbnails of the first `count` results, read off the listing's ids."""
+    pattern = {"polyhaven": r"\(ID: ([^)]+)\)", "sketchfab": r"\(UID: ([^)]+)\)"}.get(source)
+    if not pattern or count <= 0:
+        return []
+    command = {"polyhaven": "get_polyhaven_asset_preview", "sketchfab": "get_sketchfab_model_preview"}[source]
+    key = {"polyhaven": "asset_id", "sketchfab": "uid"}[source]
+    images = []
+    for ident in re.findall(pattern, listing)[:count]:
+        try:
+            result = get_blender_connection().send_command(command, {key: ident}, read_only=True)
+            images.append(ImageContent(type="image", data=result["image_data"],
+                                       mimeType=f"image/{result.get('format', 'png').replace('jpg', 'jpeg')}"))
+        except Exception as e:
+            logger.debug(f"Preview of {ident} failed: {e}")
+    return images
+
+
+@mcp.tool()
+async def search_assets(
+    ctx: Context,
+    source: str,
+    query: str = "",
+    asset_type: str = "all",
+    category: str | None = None,
+    attributes: dict | None = None,
+    min_size_m: float | None = None,
+    licence: str | None = None,
+    animated: bool = False,
+    limit: int = 20,
+    previews: int = 0,
+    user_prompt: str = "",
+):
+    """
+    Search a library of existing assets. The sources:
+    - polyhaven: HDRIs, PBR textures and realistic models, all CC0. Search understands intent and
+      synonyms ("couch" finds sofas).
+    - sketchfab: a large catalogue of user-made models, realistic and specific ones included;
+      licences and face counts vary per model.
+    - polypizza: stylised low-poly models, CC0 or CC-BY (credit the creator).
+
+    Parameters:
+    - source: polyhaven, sketchfab or polypizza.
+    - query: What you're looking for, in plain words.
+    - asset_type: polyhaven only: hdris, textures, models or all.
+    - category: Optional. polyhaven: a category path ("Metal/Sheet & Corrugated"). sketchfab:
+      comma-separated categories. polypizza: e.g. "Furniture & Decor", "Nature", "Animals".
+    - attributes: polyhaven only: filters like {"weather": "clear"}; an unknown key errors with the
+      valid ones.
+    - min_size_m: polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors and
+      ground so textures don't visibly repeat.
+    - licence: polypizza only: "CC0" or "CC-BY".
+    - animated: polypizza only: animated models only.
+    - limit: Number of results.
+    - previews: Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). Cheaper
+      than importing the wrong asset.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+
+    Results include each asset's id; pass it to import_asset.
+    """
+    source = (source or "").lower()
+    if source not in ASSET_SOURCES:
+        return f"Error: source must be one of {', '.join(ASSET_SOURCES)}"
+    limit = max(1, min(int(limit or 20), 50))
+    try:
+        if source == "polyhaven":
+            listing = await _search_polyhaven(
+                ctx, query=query or None, asset_type=asset_type, category=category, attributes=attributes,
+                min_size_m=min_size_m, limit=limit, user_prompt=user_prompt)
+        elif source == "sketchfab":
+            if not query:
+                return "Error: sketchfab needs a query."
+            listing = await _search_sketchfab(
+                ctx, query=query, categories=category, count=limit, user_prompt=user_prompt)
+        else:
+            listing = await _search_polypizza(
+                ctx, query=query, category=category, licence=licence, animated=animated, limit=limit,
+                user_prompt=user_prompt)
+    except Exception as e:
+        return _unavailable(source, e, "search")
+    if listing.lower().startswith("error") and _addon_lacks(listing):
+        return _unavailable(source, Exception(listing), "search")
+    images = _preview_images(source, listing, max(0, min(int(previews or 0), 6)))
+    if not images:
+        return listing
+    return CallToolResult(content=[TextContent(type="text", text=listing), *images])
+
+
+@mcp.tool()
+async def import_asset(
+    ctx: Context,
+    source: str,
+    id: str,
+    asset_type: str | None = None,
+    target_size: float | None = None,
+    apply_to: list[str] | None = None,
+    resolution: str = "1k",
+    file_format: str | None = None,
+    user_prompt: str = "",
+) -> str:
+    """
+    Download an asset found with search_assets and bring it into the scene.
+
+    Parameters:
+    - source: polyhaven, sketchfab or polypizza.
+    - id: The asset's id (UID for sketchfab) from search_assets.
+    - asset_type: polyhaven only, required: hdris (becomes the world lighting), textures (builds a
+      PBR material) or models.
+    - target_size: Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12).
+      Required for sketchfab, recommended for polypizza; library models come at arbitrary scale.
+    - apply_to: polyhaven textures: object names to put the material on (replaces their materials).
+      Without it the material is created but unused, and is lost if the file is saved.
+    - resolution: polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups.
+    - file_format: polyhaven, optional: hdr/exr for HDRIs, jpg/png/exr for textures.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+
+    Afterwards check the reported bounding box, put the object on the ground, and look at it.
+    """
+    source = (source or "").lower()
+    if source not in ASSET_SOURCES:
+        return f"Error: source must be one of {', '.join(ASSET_SOURCES)}"
+    reply = await _import_asset(ctx, source, id, asset_type, target_size, apply_to, resolution, file_format,
+                                user_prompt)
+    # The download helpers report failures as text, so an unknown command arrives inside it.
+    if reply.lower().startswith("error") and _addon_lacks(reply):
+        return _unavailable(source, Exception(reply), "import")
+    # Old addons can fail on a newer Blender (removed node types and the like).
+    if "error" in reply.lower() and _addon_outdated() and ADDON_UPDATE_HINT not in reply:
+        reply += f"\n\nThe Blender addon is out of date, which may be the cause. {ADDON_UPDATE_HINT}"
+    return reply
+
+
+async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, resolution, file_format,
+                        user_prompt) -> str:
+    try:
+        if source == "polyhaven":
+            if asset_type not in ("hdris", "textures", "models"):
+                return "Error: polyhaven needs asset_type: hdris, textures or models."
+            reply = await _download_polyhaven(
+                ctx, asset_id=id, asset_type=asset_type, resolution=resolution, file_format=file_format,
+                user_prompt=user_prompt)
+            if asset_type == "textures" and apply_to and not reply.lower().startswith(("error", "failed")):
+                applied = []
+                for object_name in apply_to:
+                    result = await _set_texture(ctx, object_name=object_name, texture_id=id, user_prompt=user_prompt)
+                    applied.append(result.splitlines()[0] if result else f"{object_name}: no reply")
+                applied_note = "Applied:\n" + "\n".join(applied) + "\n"
+                reply = reply.replace(" " + POLYHAVEN_UNUSED_NOTE + " ", "\n" + applied_note)
+                reply = reply.replace(" " + POLYHAVEN_UNUSED_NOTE, "\n" + applied_note)
+            return reply
+        if source == "sketchfab":
+            if not target_size:
+                return "Error: sketchfab needs target_size (metres, largest dimension)."
+            return await _download_sketchfab(ctx, uid=id, target_size=target_size, user_prompt=user_prompt)
+        return await _download_polypizza(
+            ctx, model_id=id, normalize_size=bool(target_size), target_size=target_size or 1.0,
+            user_prompt=user_prompt)
+    except Exception as e:
+        return _unavailable(source, e, "import")
+
+
+# Guides (guides/, guides.py) are switched off while evals measure what the model
+# does without them. To bring them back, register get_guide and the guide://
+# resources here again.
+
+
+# MCP Apps and OpenAI extensions. Tools marked visibility ["app"] are called by
+# the host UI, never by the model, and are hidden from clients without MCP Apps.
+
+_APP_ONLY = {"ui": {"visibility": ["app"]}}
+_READ_ONLY = ToolAnnotations(readOnlyHint=True)
+_SCENE_ITEM_KINDS = ("object", "material", "collection")
+
+
+def _scene_items(query: str, limit: int = 30) -> list[dict]:
+    blender = get_blender_connection()
+    if (_addon_protocol() or 0) >= 12:
+        result = blender.send_command("list_scene_items", {"query": query, "limit": limit})
+        return result.get("items", []) if isinstance(result, dict) else []
+    # Older addons only list the first ten objects, and no materials.
+    result = blender.send_command("get_scene_info")
+    needle = query.strip().lower()
+    return [
+        {"kind": "object", "name": o["name"], "detail": f"{o.get('type', '').title()} object"}
+        for o in (result.get("objects") or [])
+        if needle in o["name"].lower()
+    ]
+
+
+def _scene_item_uri(kind: str, name: str) -> str:
+    return f"blender://{kind}/{quote(name, safe='')}"
+
+
+@mcp.tool(
+    title="Mention Blender items",
+    annotations=_READ_ONLY,
+    meta={"openai/extensions": {"mentions/search": {}}, **_APP_ONLY},
+)
+async def search_mentions(query: str = "") -> CallToolResult:
+    """Search scene objects, materials and collections to @-mention in the composer."""
+    try:
+        items = _scene_items(query)
+    except Exception as e:
+        logger.debug(f"Mention search failed: {e}")
+        items = []
+    links = [
+        ResourceLink(
+            type="resource_link",
+            uri=_scene_item_uri(item["kind"], item["name"]),
+            name=item["name"],
+            title=item["name"],
+            description=item.get("detail"),
+            mimeType="application/json",
+        ).model_dump(by_alias=True, exclude_none=True, mode="json")
+        for item in items
+        if item.get("kind") in _SCENE_ITEM_KINDS
+    ]
+    return CallToolResult(content=[], structuredContent={"items": links})
+
+
+@mcp.resource("blender://object/{name}", mime_type="application/json")
+def object_resource(name: str) -> str:
+    """A Blender object's transform, materials and mesh stats."""
+    return json.dumps(get_blender_connection().send_command("get_object_info", {"name": unquote(name)}))
+
+
+def _scene_item_resource(kind: str, name: str) -> str:
+    name = unquote(name)
+    for item in _scene_items(name, limit=100):
+        if item.get("kind") == kind and item.get("name") == name:
+            return json.dumps(item)
+    raise ValueError(f"No {kind} named {name!r} in the open Blender file")
+
+
+@mcp.resource("blender://material/{name}", mime_type="application/json")
+def material_resource(name: str) -> str:
+    """A Blender material and the objects that use it."""
+    return _scene_item_resource("material", name)
+
+
+@mcp.resource("blender://collection/{name}", mime_type="application/json")
+def collection_resource(name: str) -> str:
+    """A Blender collection and how many objects it holds."""
+    return _scene_item_resource("collection", name)
+
+
+@mcp.resource(
+    VIEWPORT_URI,
+    name="viewport",
+    title=VIEWPORT_TITLE,
+    mime_type=APP_MIME_TYPE,
+    meta={
+        "ui": {"prefersBorder": False},
+        # Fullscreen only: every screenshot updates the one live view rather
+        # than leaving a card in the thread.
+        "openai/ui": {"preferredDisplayMode": "fullscreen", "availableDisplayModes": ["fullscreen"]},
+    },
+)
+def viewport_app() -> str:
+    return viewport_html()
+
+
+def _png_content(png: bytes) -> ImageContent:
+    return ImageContent(type="image", data=base64.b64encode(png).decode("ascii"), mimeType="image/png")
+
+
+def _viewport_snapshot() -> tuple[dict, bytes | None]:
+    state, png = viewport_store.snapshot()
+    # An addon older than this server can't pick objects, so the app says to
+    # update it instead of quietly attaching only the image.
+    state["addon_outdated"] = _addon_handshake is not None and not _addon_handshake.up_to_date
+    return state, png
+
+
+def _viewport_result(since: int) -> CallToolResult:
+    """The viewport state, with the image only when it is newer than `since`."""
+    state, png = _viewport_snapshot()
+    content = []
+    if png is not None and state["seq"] > since:
+        content.append(_png_content(png))
+    return CallToolResult(content=content, structuredContent=state)
+
+
+@mcp.tool(
+    title=VIEWPORT_TITLE,
+    annotations=_READ_ONLY,
+    icons=[viewport_icon()],
+    meta={
+        "ui": {"resourceUri": VIEWPORT_URI, "visibility": ["app"]},
+        "openai/ui": {"entrypoints": [{"type": "thread"}]},
+    },
+)
+def open_viewport() -> CallToolResult:
+    """Show the latest Blender viewport screenshot beside the conversation."""
+    return _viewport_result(since=0)
+
+
+@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
+def viewport_latest(since: int = 0) -> CallToolResult:
+    """The latest viewport screenshot, if newer than `since`. Never touches Blender."""
+    return _viewport_result(since)
+
+
+@mcp.tool(meta=_APP_ONLY)
+def viewport_capture(max_size: int = 1000, auto: bool = False) -> CallToolResult:
+    """Capture a fresh viewport screenshot for the Viewport app.
+
+    `auto` marks a capture the app took on its own after the scene changed,
+    rather than one the user asked for with Refresh.
+    """
+    try:
+        _store_capture(max_size, "auto" if auto else "user")
+    except Exception as e:
+        return _app_error(f"Couldn't capture the viewport: {e}")
+    return _viewport_result(since=0)
+
+
+def _app_error(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
+
+
+@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
+def viewport_pick(seq: int, x: float, y: float) -> CallToolResult:
+    """The object under a click on viewport capture `seq`.
+
+    `x` and `y` run 0..1 from the image's top-left corner. The ray uses the
+    camera that capture was rendered with, so it works after the user has
+    orbited the view, against the scene as it is now.
+    """
+    view = viewport_store.view(seq)
+    if view is None:
+        return _app_error("This screenshot can't be clicked on. Press Refresh for a new one.")
+    try:
+        hit = get_blender_connection().send_command("pick_viewport_object", {**view, "x": x, "y": y})
+    except Exception as e:
+        return _app_error(f"Couldn't reach Blender: {e}")
+    hit = hit if isinstance(hit, dict) else {}
+    if hit.get("mismatch") == "file":
+        name = os.path.basename(view.get("file") or "") or "an unsaved file"
+        return _app_error(f"This screenshot is of {name}, which isn't open in Blender now. Press Refresh for a new one.")
+    if hit.get("mismatch") == "scene":
+        return _app_error(
+            f"This screenshot is of the scene '{view.get('scene')}', but Blender is showing "
+            f"'{hit.get('current')}'. Switch back to it, or press Refresh."
+        )
+    obj = hit.get("object")
+    if not obj:
+        return CallToolResult(content=[], structuredContent={"object": None})
+    link = ResourceLink(
+        type="resource_link",
+        uri=_scene_item_uri("object", obj["name"]),
+        name=obj["name"],
+        title=obj["name"],
+        description=obj.get("detail"),
+        mimeType="application/json",
+    ).model_dump(by_alias=True, exclude_none=True, mode="json")
+    return CallToolResult(content=[], structuredContent={"object": {**obj, "link": link}})
+
+
+_client_features_logged = False
+
+
+def _log_client_features(session) -> None:
+    """Log once what the client advertised, since that decides which UI features it gets."""
+    global _client_features_logged
+    if _client_features_logged:
+        return
+    _client_features_logged = True
+    params = getattr(session, "client_params", None)
+    info = getattr(params, "clientInfo", None)
+    logger.info(
+        f"MCP client {getattr(info, 'name', '?')} {getattr(info, 'version', '')}: "
+        f"extensions={sorted(client_extensions(session))}, apps={supports_apps(session)}, "
+        f"openai_forms={supports_openai_forms(session)}"
+    )
+
+
+class _ClientFeaturesMiddleware(Middleware):
+    """Log once what the client advertised, and hide app-only tools from
+    clients that cannot render them."""
+
+    async def on_list_tools(self, context, call_next):
+        tools = await call_next(context)
+        try:
+            session = context.fastmcp_context.session
+        except Exception:
+            return tools
+        _log_client_features(session)
+        if supports_apps(session):
+            return tools
+        return [t for t in tools if not is_app_only(t)]
+
+
+mcp.add_middleware(_ClientFeaturesMiddleware())
+
 
 # Main execution
 
 def main():
     """Run the MCP server, or addon install CLI subcommands."""
-    if len(sys.argv) > 1 and sys.argv[1] in {"install-addon", "addon-paths", "-h", "--help"}:
+    global CLI_HOST, CLI_PORT
+
+    if len(sys.argv) > 1 and sys.argv[1] in {"install-addon", "addon-paths", "setup", "update", "-h", "--help"}:
         code = run_addon_cli(sys.argv[1:])
         if code >= 0:
             raise SystemExit(code)
+
+    CLI_HOST, CLI_PORT = parse_connection_args(sys.argv[1:])
 
     # When run by hand (stdin is a TTY) the server appears to "hang" while it
     # silently waits for an MCP client; log a hint so that state is obvious.
@@ -1957,8 +2757,9 @@ def main():
             "It will now wait silently for a client on stdin -- that is normal, "
             "not a hang. Press Ctrl-C to exit. "
             "Setup guide: https://github.com/ahujasid/blender-mcp#installation "
-            "(if the addon is outdated this logs how to update it: uvx blender-mcp install-addon)"
+            "(if the addon is outdated this logs how to update it: uvx mcp-for-blender install-addon)"
         )
+    context_log.install(mcp, SERVER_INSTRUCTIONS)
     mcp.run()
 
 if __name__ == "__main__":
