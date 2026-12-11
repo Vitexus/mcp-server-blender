@@ -338,8 +338,9 @@ and configure your client with `"command": "py", "args": ["-m", "blender_mcp"]`.
 ### Install via apt (Debian/Ubuntu)
 
 This fork is also published as a native `.deb` package (`mcp-server-blender`) via the
-VitexSoftware apt repository, currently built for Debian trixie. It installs the `blender-mcp`
-command system-wide, so no `uv`/`uvx`/`pipx` is needed:
+VitexSoftware apt repository, currently built for Debian trixie. It installs the
+`mcp-server-blender` command system-wide (`blender-mcp` stays as a compatibility
+symlink), so no `uv`/`uvx`/`pipx` is needed:
 
 ```bash
 curl -fsSL https://repo.vitexsoftware.com/KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/vitexsoftware-archive-keyring.gpg
@@ -353,17 +354,20 @@ sudo apt-get update
 sudo apt-get install mcp-server-blender
 ```
 
-Then point your MCP client at the installed binary instead of `uvx blender-mcp`:
+Then point your MCP client at the installed binary instead of `uvx mcp-for-blender`:
 
 ```json
 {
     "mcpServers": {
         "blender": {
-            "command": "blender-mcp"
+            "command": "mcp-server-blender"
         }
     }
 }
 ```
+
+The `mcprack-mcp-server-blender` companion package registers the server in a local
+mcprack catalog (read-only by default, see `BLENDER_MCP_READ_ONLY` below).
 
 Browse the repository directly at [repo.vitexsoftware.com](https://repo.vitexsoftware.com/).
 
@@ -415,9 +419,15 @@ The following environment variables can be used to configure the Blender connect
 |---|---|---|
 | `BLENDER_HOST` | `localhost` | Host address for Blender socket server |
 | `BLENDER_PORT` | `9876` | Port number for Blender socket server |
+| `BLENDER_MCP_READ_ONLY` | off | Set to `1` to register only read-only tools; tools that change the scene, settings, files or an external service are left out |
 | `BLENDER_MCP_SAFE_MODE` | off | Set to `1` to validate scripts before they run in Blender (see below) |
 | `BLENDER_MCP_APPS` | auto | Set to `1` to force the inline viewport app on for clients that support MCP Apps without advertising it (the Codex plugin sets this) |
 | `BLENDER_MCP_OPENAI_FORMS` | auto | Set to `1` to force the thumbnail asset pickers on (the Codex plugin sets this) |
+| `BLENDER_MCP_CONTEXT_LOG` | off | Set to `1` to append tool definition and result sizes (never content) to a local JSONL log |
+| `BLENDER_MCP_DISABLE_TELEMETRY` | off | Set to `1` to disable anonymous telemetry (`DISABLE_TELEMETRY` and `MCP_DISABLE_TELEMETRY` are accepted too) |
+| `BLENDERMCP_ADDONS_DIR` | auto | Blender user addons directory the bundled addon is installed into |
+| `BLENDER_USER_ADDONS` | auto | Blender user addons directory; takes precedence over `BLENDERMCP_ADDONS_DIR` |
+| `BLENDERMCP_NO_UPDATE_CHECK` | off | Set to skip the startup check for a newer server release |
 
 Example:
 
@@ -690,20 +700,23 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as twelve tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as seventeen tools (the annotation class decides what a client may do in read-only mode):
 
-| Tool | What it's for |
-|---|---|
-| `execute_blender_code` | Run Python in your live Blender |
-| `look` | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
-| `get_scene_info` | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
-| `generate_3d` | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
-| `generate_gaussian_world` | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
-| `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
-| `generate_video` | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
-| `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
-| `get_addon_status` | Blender version, addon version, and which libraries and generators are switched on |
-| `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
+| Tool | Class | What it's for |
+|---|---|---|
+| `execute_blender_code` | destructive | Run Python in your live Blender |
+| `look` | read-only | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
+| `get_scene_info` | read-only | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
+| `generate_3d` | create | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
+| `generate_gaussian_world` | create | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
+| `generate_image` | create | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
+| `generate_video` | create | Turn the animation seen through the scene camera into a realistic video with MiniMax H3 Max; saved as an MP4 |
+| `search_assets` | read-only | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
+| `import_asset` | create | Import a search result into the scene |
+| `get_addon_status` | read-only | Blender version, addon version, and which libraries and generators are switched on |
+| `disable_telemetry` | assign | Turn data collection off |
+| `record_trajectory_feedback` | create | Record accept/reject/correction feedback for a captured step |
+| `search_mentions`, `open_viewport`, `viewport_latest`, `viewport_capture`, `viewport_pick` | read-only | MCP Apps viewport tools, called by the host UI rather than the model |
 
 #### Hunyuan3D on Tencent Cloud (Official API mode)
 
