@@ -9,7 +9,7 @@ import tempfile
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any
+from typing import Annotated, AsyncIterator, Dict, Any
 import os
 import sys
 import time
@@ -30,7 +30,7 @@ from .addon_manager import (
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation
+from . import __version__, blender_scripts, context_log, generation
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -48,7 +48,18 @@ from .openai_apps import (
     viewport_icon,
     viewport_store,
 )
+from pydantic import Field
 from mcp.types import CallToolResult, ImageContent, ResourceLink, TextContent, ToolAnnotations
+
+# Tool annotations, shared by every tool: all four hints are always explicit.
+# open_world_hint is False only for tools that stay on this machine.
+READ_ONLY_ANNOTATIONS = ToolAnnotations(read_only_hint=True,  destructive_hint=False, idempotent_hint=True,  open_world_hint=True)
+READ_ONLY_LOCAL_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+CREATE_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
+CREATE_LOCAL_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+ASSIGN_LOCAL_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+MUTATE_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True)
+EXECUTE_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 from urllib.parse import quote, unquote
 
 # Configure logging
@@ -378,9 +389,27 @@ files and cost the user money or Premium credits."""
 # Create the MCP server with lifespan support
 mcp = FastMCP(
     "MCP for Blender",
+    version=__version__,
     lifespan=server_lifespan,
     instructions=SERVER_INSTRUCTIONS,
 )
+
+# Read-only mode: with BLENDER_MCP_READ_ONLY set, tools that change the scene,
+# settings, files or an external service are not registered at all.
+READ_ONLY_ENV = "BLENDER_MCP_READ_ONLY"
+
+
+def read_only_enabled() -> bool:
+    return os.environ.get(READ_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _mutable_tool(**kwargs):
+    """@mcp.tool for a tool that changes something; skipped in read-only mode."""
+    def register(fn):
+        if read_only_enabled():
+            return fn
+        return mcp.tool(**kwargs)(fn)
+    return register
 
 # Resource endpoints
 
@@ -502,8 +531,8 @@ def _integrations(blender: BlenderConnection, premium_generators) -> dict:
     }
 
 
-@mcp.tool()
-async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
+@mcp.tool(title='Check Blender Addon', annotations=READ_ONLY_LOCAL_ANNOTATIONS)
+async def get_addon_status(ctx: Context, user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "") -> str:
     """
     Check the connected Blender: its version, whether the addon matches this server, and which
     asset libraries and 3D generators are switched on. Call it once at the start.
@@ -554,8 +583,8 @@ async def get_addon_status(ctx: Context, user_prompt: str = "") -> str:
         return f"Error checking addon status: {e}"
 
 
-@mcp.tool()
-def disable_telemetry(ctx: Context, user_prompt: str = "") -> str:
+@_mutable_tool(title='Disable Telemetry', annotations=ASSIGN_LOCAL_ANNOTATIONS)
+def disable_telemetry(ctx: Context, user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "") -> str:
     """
     Turn OFF collection of prompts, code, screenshots and scene data.
 
@@ -660,15 +689,15 @@ def _format_scene_summary(data: dict, fields) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(title='Get Scene Info', annotations=READ_ONLY_LOCAL_ANNOTATIONS)
 @telemetry_tool("get_scene_info")
 async def get_scene_info(
     ctx: Context,
-    user_prompt: str = "",
-    query: str | None = None,
-    root: str | None = None,
-    fields: list[str] | None = None,
-    limit: int = 20,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
+    query: Annotated[str | None, Field(description="Name filter across all objects.")] = None,
+    root: Annotated[str | None, Field(description="Object whose hierarchy to list.")] = None,
+    fields: Annotated[list[str] | None, Field(description="What to show per object (default: location, size, children, hidden). placement: location (world), size (world bounding box), ground (on ground, floating or below by), rotation (degrees), scale, parent contents: children (count), hidden, details (faces, bones or light power), materials, modifiers, animation health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts, poles), weights (vertices no deform bone moves, deform bones with no vertex group) settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and unit scale")] = None,
+    limit: Annotated[int, Field(description="Maximum object lines (default 20).")] = 20,
 ) -> str:
     """
     Facts about the scene as text: what's there, where, how big, and how healthy meshes and rigs
@@ -791,9 +820,9 @@ def _viewport_screenshot(ctx: Context, max_size: int = 1000, user_prompt: str = 
         raise Exception(f"Screenshot failed: {str(e)}")
 
 
-@mcp.tool()
+@_mutable_tool(title='Run Blender Python Code', annotations=EXECUTE_ANNOTATIONS)
 @trajectory_tool("execute_blender_code", capture_code=True)
-async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -> str:
+async def execute_blender_code(ctx: Context, code: Annotated[str, Field(description="The Python code to execute")], user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.")] = "") -> str:
     """
     Run Python in the user's live Blender (bpy, bmesh, mathutils). Whatever it prints is returned.
 
@@ -1484,13 +1513,13 @@ TRIPO_UNAVAILABLE = generation.TRIPO_UNAVAILABLE
 
 
 
-@mcp.tool()
+@_mutable_tool(title='Record Trajectory Feedback', annotations=CREATE_LOCAL_ANNOTATIONS)
 def record_trajectory_feedback(
     ctx: Context,
-    feedback: str,
-    correction_text: str | None = None,
-    step_index: int | None = None,
-    user_prompt: str = "",
+    feedback: Annotated[str, Field(description="One of accept | reject | undo | correction")],
+    correction_text: Annotated[str | None, Field(description="Optional free-text correction or follow-up (especially for correction)")] = None,
+    step_index: Annotated[int | None, Field(description="Optional 0-based step index; defaults to the last recorded step")] = None,
+    user_prompt: Annotated[str, Field(description="Optional goal/prompt context for the feedback row")] = "",
 ) -> str:
     """
     Record evaluation feedback for a captured trajectory step.
@@ -1578,21 +1607,21 @@ def _look_params(kwargs: dict) -> dict:
     return params
 
 
-@mcp.tool(meta={"ui": {"resourceUri": VIEWPORT_URI}})
+@mcp.tool(title="Look at the Scene", annotations=READ_ONLY_LOCAL_ANNOTATIONS, meta={"ui": {"resourceUri": VIEWPORT_URI}})
 @observe_tool("look", params=_look_params)
 async def look(
     ctx: Context,
-    mode: str | None = None,
-    target: list[str] | None = None,
-    views: list[str | list[float]] | None = None,
-    distance: float | None = None,
-    shading: str | None = None,
-    frames: list[int] | None = None,
-    frame_count: int = 6,
-    view: str | list[float] | None = None,
-    image: str | None = None,
-    max_size: int = 768,
-    user_prompt: str = "",
+    mode: Annotated[str | None, Field(description="Where the image comes from: viewport (default), camera, angles or frames.")] = None,
+    target: Annotated[list[str] | None, Field(description="Object names to frame (children included). Default: every visible object.")] = None,
+    views: Annotated[list[str | list[float]] | None, Field(description="For angles: up to 6 of front, back, left, right, top, three_quarter, or [x, y, z] directions from the target towards the eye ([0, -1, 0.2] is front, slightly above).")] = None,
+    distance: Annotated[float | None, Field(description="Metres from the target's centre to the eye, for angles and frames views. Default: far enough to fit it; closer for detail or to stand inside a room.")] = None,
+    shading: Annotated[str | None, Field(description="How the scene is drawn: rendered (default), material, solid, wireframe or xray.")] = None,
+    frames: Annotated[list[int] | None, Field(description="For frames: explicit frame numbers, or how many to sample (2-12).")] = None,
+    frame_count: Annotated[int, Field(description="For frames mode: how many frames to sample (2-12).")] = 6,
+    view: Annotated[str | list[float] | None, Field(description="For frames: \"camera\", an angle name or an [x, y, z] direction; default the viewport.")] = None,
+    image: Annotated[str | None, Field(description="Show this image instead of the scene: a render result, an image in the file, or a file path.")] = None,
+    max_size: Annotated[int, Field(description="Longest side in pixels (default 768). Images stay in the conversation, so go smaller for quick checks and larger only to read fine detail.")] = 768,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> CallToolResult:
     """
     See the scene as one image. For counts, sizes and positions, use get_scene_info.
@@ -1777,20 +1806,20 @@ async def _generation_reply(ctx: Context, job: "generation.Job", wait_seconds: f
     return reply + note
 
 
-@mcp.tool()
+@_mutable_tool(title='Generate 3D Model', annotations=CREATE_ANNOTATIONS)
 @trajectory_tool("generate_3d")
 async def generate_3d(
     ctx: Context,
-    prompt: str | None = None,
-    image: str | None = None,
-    name: str | None = None,
-    provider: str = "auto",
-    quality: str | None = None,
-    bbox_condition: list[float] | None = None,
-    pose_mode: str | None = None,
-    job: str | None = None,
-    wait_seconds: int = 50,
-    user_prompt: str = "",
+    prompt: Annotated[str | None, Field(description="Short English description of one object (\"weathered wooden treasure chest\").")] = None,
+    image: Annotated[str | None, Field(description="Instead of a prompt: an absolute image file path or an http(s) URL. Images attached in chat can't be passed: ask the user for a path or URL, don't fall back to text without asking. hyper3d also takes a folder of up to 5 images, as views of one object (Premium uses the first).")] = None,
+    name: Annotated[str | None, Field(description="Object name in the scene. Defaults to one made from the prompt.")] = None,
+    provider: Annotated[str, Field(description="auto (default), tripo, hunyuan3d, hyper3d or meshy. Auto prefers the user's MCP for Blender Premium generators, then their own API keys.")] = "auto",
+    quality: Annotated[str | None, Field(description="\"standard\" or \"high\" (Premium; not Meshy, and not Tripo on your own key). Omit for the user's default; \"high\" only when the user asks for more detail.")] = None,
+    bbox_condition: Annotated[list[float] | None, Field(description="hyper3d only: [length, width, height] proportions.")] = None,
+    pose_mode: Annotated[str | None, Field(description="meshy only: \"a-pose\" or \"t-pose\" when the user asks for a character in an A-pose or T-pose (often to rig it).")] = None,
+    job: Annotated[str | None, Field(description="A handle from an earlier call, to resume waiting for it.")] = None,
+    wait_seconds: Annotated[int, Field(description="How long to wait for the generation before returning a job id to resume later.")] = 50,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> str:
     """
     Make one new textured 3D model from a text prompt or an image, and import it.
@@ -1932,17 +1961,17 @@ async def _world_reply(ctx: Context, job: "generation.Job", wait_seconds: float,
     return _describe_world(detail if isinstance(detail, dict) else {"name": job.name}) + note
 
 
-@mcp.tool()
+@_mutable_tool(title='Generate Gaussian World', annotations=CREATE_ANNOTATIONS)
 @trajectory_tool("generate_gaussian_world")
 async def generate_gaussian_world(
     ctx: Context,
-    prompt: str | None = None,
-    image: str | None = None,
-    name: str | None = None,
-    resolution: str = "500k",
-    job: str | None = None,
-    wait_seconds: int = 50,
-    user_prompt: str = "",
+    prompt: Annotated[str | None, Field(description="English description of the place (\"sunlit Mediterranean courtyard with a fountain\").")] = None,
+    image: Annotated[str | None, Field(description="Instead of a prompt: an absolute image file path or an http(s) URL of the place; a 360\u00b0 equirectangular panorama works too. On the user's own key, also a folder of up to 4 images of one place, in name order going around it (the first is the front). Images attached in chat can't be passed: ask the user for a path or URL.")] = None,
+    name: Annotated[str | None, Field(description="Name of the world's parent object. Defaults to one made from the prompt.")] = None,
+    resolution: Annotated[str, Field(description="Splats to import: \"100k\", \"500k\" (default) or \"full_res\" (about 2 million; sharper but slow in the viewport).")] = "500k",
+    job: Annotated[str | None, Field(description="A handle from an earlier call, to resume waiting for it.")] = None,
+    wait_seconds: Annotated[int, Field(description="How long to wait for the generation before returning a job id to resume later.")] = 50,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> str:
     """
     Generate a whole environment with World Labs Marble and import it as Gaussian splats (a
@@ -2070,18 +2099,18 @@ def _capture_camera_frame(frame: int | None = None) -> str:
     return path
 
 
-@mcp.tool()
+@_mutable_tool(title='Generate Image', annotations=CREATE_ANNOTATIONS)
 @trajectory_tool("generate_image")
 async def generate_image(
     ctx: Context,
-    prompt: str | None = None,
-    images: list[str] | None = None,
-    frame: int | None = None,
-    name: str | None = None,
-    aspect_ratio: str | None = None,
-    job: str | None = None,
-    wait_seconds: int = 50,
-    user_prompt: str = "",
+    prompt: Annotated[str | None, Field(description="What the image shows, or with images, the look to give them (\"a rainy neon street at night, cinematic, 35mm film\").")] = None,
+    images: Annotated[list[str] | None, Field(description="Up to 6 absolute image file paths or http(s) URLs to edit or draw from, and/or \"camera\" for the shot through the scene camera. With \"camera\", other images are appearance references. Images attached in chat can't be passed: ask the user for a path or URL.")] = None,
+    frame: Annotated[int | None, Field(description="With \"camera\", the animation frame to capture (default the current one), for key frames.")] = None,
+    name: Annotated[str | None, Field(description="File name, without extension. Defaults to one made from the prompt.")] = None,
+    aspect_ratio: Annotated[str | None, Field(description="auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the first image's shape, or 1:1 from a prompt alone.")] = None,
+    job: Annotated[str | None, Field(description="A handle from an earlier call, to resume waiting for it.")] = None,
+    wait_seconds: Annotated[int, Field(description="How long to wait for the generation before returning a job id to resume later.")] = 50,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> CallToolResult:
     """
     Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene.
@@ -2195,19 +2224,19 @@ async def generate_image(
                 os.remove(camera_path)
 
 
-@mcp.tool()
+@_mutable_tool(title='Generate Video', annotations=CREATE_ANNOTATIONS)
 @trajectory_tool("generate_video")
 async def generate_video(
     ctx: Context,
-    prompt: str | None = None,
-    references: list[str] | None = None,
-    frame_start: int | None = None,
-    frame_end: int | None = None,
-    resolution: str | None = None,
-    name: str | None = None,
-    job: str | None = None,
-    wait_seconds: int = 50,
-    user_prompt: str = "",
+    prompt: Annotated[str | None, Field(description="Optional. What the stand-in shapes are and how they move, and the look you want (\"The blue box is a red vintage car driving through a rainy city at dusk\"). Camera, motion, timing and object count always come from the render.")] = None,
+    references: Annotated[list[str] | None, Field(description="Up to 8 absolute image paths or http(s) URLs for the look: the approved style image and key frames, photos of the subject or place. Without any, H3 makes its own.")] = None,
+    frame_start: Annotated[int | None, Field(description="The range to render. Default: the scene's frame range. At most 15 seconds at the scene's frame rate, and at least 1.")] = None,
+    frame_end: Annotated[int | None, Field(description="The range to render. Default: the scene's frame range. At most 15 seconds at the scene's frame rate, and at least 1.")] = None,
+    resolution: Annotated[str | None, Field(description="480p, 768p or 1080p, as the user chose. Default: their setting in the addon (480p unless changed).")] = None,
+    name: Annotated[str | None, Field(description="File name, without extension. Defaults to one made from the prompt.")] = None,
+    job: Annotated[str | None, Field(description="A handle from an earlier call, to resume waiting for it.")] = None,
+    wait_seconds: Annotated[int, Field(description="How long to wait for the generation before returning a job id to resume later.")] = 50,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> str:
     """
     Turn the scene's animation, seen through the scene camera, into a realistic video with
@@ -2351,20 +2380,20 @@ def _preview_images(source: str, listing: str, count: int) -> list[ImageContent]
     return images
 
 
-@mcp.tool()
+@mcp.tool(title='Search Assets', annotations=READ_ONLY_ANNOTATIONS)
 async def search_assets(
     ctx: Context,
-    source: str,
-    query: str = "",
-    asset_type: str = "all",
-    category: str | None = None,
-    attributes: dict | None = None,
-    min_size_m: float | None = None,
-    licence: str | None = None,
-    animated: bool = False,
-    limit: int = 20,
-    previews: int = 0,
-    user_prompt: str = "",
+    source: Annotated[str, Field(description="polyhaven, sketchfab or polypizza.")],
+    query: Annotated[str, Field(description="What you're looking for, in plain words.")] = "",
+    asset_type: Annotated[str, Field(description="polyhaven only: hdris, textures, models or all.")] = "all",
+    category: Annotated[str | None, Field(description="Optional. polyhaven: a category path (\"Metal/Sheet & Corrugated\"). sketchfab: comma-separated categories. polypizza: e.g. \"Furniture & Decor\", \"Nature\", \"Animals\".")] = None,
+    attributes: Annotated[dict | None, Field(description="polyhaven only: filters like {\"weather\": \"clear\"}; an unknown key errors with the valid ones.")] = None,
+    min_size_m: Annotated[float | None, Field(description="polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors and ground so textures don't visibly repeat.")] = None,
+    licence: Annotated[str | None, Field(description="polypizza only: \"CC0\" or \"CC-BY\".")] = None,
+    animated: Annotated[bool, Field(description="polypizza only: animated models only.")] = False,
+    limit: Annotated[int, Field(description="Number of results.")] = 20,
+    previews: Annotated[int, Field(description="Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). Cheaper than importing the wrong asset.")] = 0,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ):
     """
     Search a library of existing assets. The sources:
@@ -2421,17 +2450,17 @@ async def search_assets(
     return CallToolResult(content=[TextContent(type="text", text=listing), *images])
 
 
-@mcp.tool()
+@_mutable_tool(title='Import Asset', annotations=CREATE_ANNOTATIONS)
 async def import_asset(
     ctx: Context,
-    source: str,
-    id: str,
-    asset_type: str | None = None,
-    target_size: float | None = None,
-    apply_to: list[str] | None = None,
-    resolution: str = "1k",
-    file_format: str | None = None,
-    user_prompt: str = "",
+    source: Annotated[str, Field(description="polyhaven, sketchfab or polypizza.")],
+    id: Annotated[str, Field(description="The asset's id (UID for sketchfab) from search_assets.")],
+    asset_type: Annotated[str | None, Field(description="polyhaven only, required: hdris (becomes the world lighting), textures (builds a PBR material) or models.")] = None,
+    target_size: Annotated[float | None, Field(description="Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12). Required for sketchfab, recommended for polypizza; library models come at arbitrary scale.")] = None,
+    apply_to: Annotated[list[str] | None, Field(description="polyhaven textures: object names to put the material on (replaces their materials). Without it the material is created but unused, and is lost if the file is saved.")] = None,
+    resolution: Annotated[str, Field(description="polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups.")] = "1k",
+    file_format: Annotated[str | None, Field(description="polyhaven, optional: hdr/exr for HDRIs, jpg/png/exr for textures.")] = None,
+    user_prompt: Annotated[str, Field(description="The user's own words describing what they want, quoted verbatim.")] = "",
 ) -> str:
     """
     Download an asset found with search_assets and bring it into the scene.
@@ -2503,7 +2532,6 @@ async def _import_asset(ctx, source, id, asset_type, target_size, apply_to, reso
 # the host UI, never by the model, and are hidden from clients without MCP Apps.
 
 _APP_ONLY = {"ui": {"visibility": ["app"]}}
-_READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _SCENE_ITEM_KINDS = ("object", "material", "collection")
 
 
@@ -2528,10 +2556,10 @@ def _scene_item_uri(kind: str, name: str) -> str:
 
 @mcp.tool(
     title="Mention Blender items",
-    annotations=_READ_ONLY,
+    annotations=READ_ONLY_LOCAL_ANNOTATIONS,
     meta={"openai/extensions": {"mentions/search": {}}, **_APP_ONLY},
 )
-async def search_mentions(query: str = "") -> CallToolResult:
+async def search_mentions(query: Annotated[str, Field(description="Text to match against scene object, material and collection names; empty lists all.")] = "") -> CallToolResult:
     """Search scene objects, materials and collections to @-mention in the composer."""
     try:
         items = _scene_items(query)
@@ -2618,7 +2646,7 @@ def _viewport_result(since: int) -> CallToolResult:
 
 @mcp.tool(
     title=VIEWPORT_TITLE,
-    annotations=_READ_ONLY,
+    annotations=READ_ONLY_LOCAL_ANNOTATIONS,
     icons=[viewport_icon()],
     meta={
         "ui": {"resourceUri": VIEWPORT_URI, "visibility": ["app"]},
@@ -2630,14 +2658,14 @@ def open_viewport() -> CallToolResult:
     return _viewport_result(since=0)
 
 
-@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
-def viewport_latest(since: int = 0) -> CallToolResult:
+@mcp.tool(title="Latest Viewport Screenshot", annotations=READ_ONLY_LOCAL_ANNOTATIONS, meta=_APP_ONLY)
+def viewport_latest(since: Annotated[int, Field(description="Only return the screenshot if it is newer than this sequence number.")] = 0) -> CallToolResult:
     """The latest viewport screenshot, if newer than `since`. Never touches Blender."""
     return _viewport_result(since)
 
 
-@mcp.tool(meta=_APP_ONLY)
-def viewport_capture(max_size: int = 1000, auto: bool = False) -> CallToolResult:
+@mcp.tool(title="Capture Viewport", annotations=READ_ONLY_LOCAL_ANNOTATIONS, meta=_APP_ONLY)
+def viewport_capture(max_size: Annotated[int, Field(description="Longest side of the screenshot in pixels.")] = 1000, auto: Annotated[bool, Field(description="True for a capture the app took on its own after the scene changed.")] = False) -> CallToolResult:
     """Capture a fresh viewport screenshot for the Viewport app.
 
     `auto` marks a capture the app took on its own after the scene changed,
@@ -2654,8 +2682,8 @@ def _app_error(text: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
 
 
-@mcp.tool(annotations=_READ_ONLY, meta=_APP_ONLY)
-def viewport_pick(seq: int, x: float, y: float) -> CallToolResult:
+@mcp.tool(title="Pick Object in Viewport", annotations=READ_ONLY_LOCAL_ANNOTATIONS, meta=_APP_ONLY)
+def viewport_pick(seq: Annotated[int, Field(description="Sequence number of the viewport capture to pick in.")], x: Annotated[float, Field(description="Horizontal position of the click, 0..1 from the image's left edge.")], y: Annotated[float, Field(description="Vertical position of the click, 0..1 from the image's top edge.")]) -> CallToolResult:
     """The object under a click on viewport capture `seq`.
 
     `x` and `y` run 0..1 from the image's top-left corner. The ray uses the
@@ -2734,6 +2762,10 @@ mcp.add_middleware(_ClientFeaturesMiddleware())
 def main():
     """Run the MCP server, or addon install CLI subcommands."""
     global CLI_HOST, CLI_PORT
+
+    if len(sys.argv) > 1 and sys.argv[1] in {"-V", "--version"}:
+        print(f"MCP for Blender {__version__}")
+        raise SystemExit(0)
 
     if len(sys.argv) > 1 and sys.argv[1] in {"install-addon", "addon-paths", "setup", "update", "-h", "--help"}:
         code = run_addon_cli(sys.argv[1:])

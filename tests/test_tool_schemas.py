@@ -21,7 +21,7 @@ def test_null_defaults_accept_null():
     bad = [
         f"{tool.name}.{name}"
         for tool in tools
-        for name, prop in tool.to_mcp_tool().inputSchema.get("properties", {}).items()
+        for name, prop in tool.to_mcp_tool().input_schema.get("properties", {}).items()
         if "default" in prop and prop["default"] is None and not _accepts_null(prop)
     ]
     assert not bad, f"default null but schema rejects null: {bad}"

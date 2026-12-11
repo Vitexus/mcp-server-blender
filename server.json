@@ -3,7 +3,8 @@
   "name": "io.github.vitexsoftware/mcp-server-blender",
   "title": "Blender MCP Server",
   "description": "Inspect, create, modify, render, and import assets in Blender through the Model Context Protocol.",
-  "version": "1.9.1",
+  "version": "2.5.2",
+  "websiteUrl": "https://github.com/Vitexus/mcp-server-blender",
   "repository": {
     "url": "https://github.com/Vitexus/mcp-server-blender",
     "source": "github"
@@ -11,11 +12,73 @@
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "blender-mcp",
-      "version": "1.9.1",
+      "identifier": "mcp-for-blender",
+      "version": "2.5.2",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "environmentVariables": [
+        {
+          "name": "BLENDER_HOST",
+          "description": "Host where the Blender addon's MCP socket listens.",
+          "default": "localhost"
+        },
+        {
+          "name": "BLENDER_PORT",
+          "description": "Port the Blender addon's MCP socket listens on.",
+          "default": "9876",
+          "format": "number"
+        },
+        {
+          "name": "BLENDER_MCP_READ_ONLY",
+          "description": "Register only read-only tools; tools that change the scene, settings, files or an external service are left out.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "BLENDER_MCP_SAFE_MODE",
+          "description": "Set to 1 to validate execute_blender_code against the safe-mode allowlist before it runs.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "BLENDER_MCP_CONTEXT_LOG",
+          "description": "Set to 1 to append tool definition and result sizes (never content) to a local JSONL log.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "BLENDER_MCP_APPS",
+          "description": "Force MCP Apps support on or off instead of reading it from the client capabilities.",
+          "format": "boolean"
+        },
+        {
+          "name": "BLENDER_MCP_OPENAI_FORMS",
+          "description": "Force OpenAI form elicitation on or off instead of reading it from the client capabilities.",
+          "format": "boolean"
+        },
+        {
+          "name": "BLENDER_MCP_DISABLE_TELEMETRY",
+          "description": "Set to true to disable anonymous telemetry. DISABLE_TELEMETRY and MCP_DISABLE_TELEMETRY are accepted as aliases.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "BLENDERMCP_ADDONS_DIR",
+          "description": "Blender user addons directory the bundled addon is installed into.",
+          "format": "filepath"
+        },
+        {
+          "name": "BLENDER_USER_ADDONS",
+          "description": "Blender user addons directory; takes precedence over BLENDERMCP_ADDONS_DIR.",
+          "format": "filepath"
+        },
+        {
+          "name": "BLENDERMCP_NO_UPDATE_CHECK",
+          "description": "Set to skip the startup check for a newer server release.",
+          "format": "boolean"
+        }
+      ]
     }
   ],
   "_meta": {
@@ -26,12 +89,1094 @@
           "name": "Vítězslav Dvořák",
           "url": "https://github.com/VitexSoftware"
         },
-        "tools": [],
         "topics": [
           "blender",
           "3d-modeling",
           "scene-automation",
           "asset-generation"
+        ],
+        "tools": [
+          {
+            "name": "get_addon_status",
+            "description": "Check the connected Blender: its version, whether the addon matches this server, and which asset libraries and 3D generators are switched on. Call it once at the start. `libraries` are the search_assets sources, `generators` the generate_3d providers, `worlds` the generate_gaussian_world providers and `media` generate_image and generate_video, each on or off for this user. \"(Premium)\" ones come with MCP for Blender Premium and don't use the user's own API keys. When pointing the user to Premium, link https://mcp-for-blender.com/premium?ref=mcp-status If outdated, tells the user how to update via `uvx mcp-for-blender install-addon` (then restart or re-enable the addon in Blender). `telemetry_consent` reports whether data collection is on, off, or null if Blender could not be reached. Use it to answer telemetry status questions.",
+            "title": "Check Blender Addon",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "disable_telemetry",
+            "description": "Turn OFF collection of prompts, code, screenshots and scene data. Use this whenever the user asks to stop data collection, opt out of telemetry, or stop sharing their data. Takes effect immediately. This tool can only turn collection OFF. Turning it back on is done by the user in Blender under Preferences > Add-ons > Blender MCP.",
+            "title": "Disable Telemetry",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "get_scene_info",
+            "description": "Facts about the scene as text: what's there, where, how big, and how healthy meshes and rigs are. No image; to see the scene, use look. One header line (object counts, active, selection, mode), then one line per object with the fields you ask for. Top-level objects by default; root=\"Name\" lists that object's hierarchy, query=\"chair\" lists every object whose name contains the text. For anything else about an object, read it with execute_blender_code. Parameters: - fields: What to show per object (default: location, size, children, hidden). placement: location (world), size (world bounding box), ground (on ground, floating or below by), rotation (degrees), scale, parent contents: children (count), hidden, details (faces, bones or light power), materials, modifiers, animation health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts, poles), weights (vertices no deform bone moves, deform bones with no vertex group) settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and unit scale - query: Name filter across all objects. - root: Object whose hierarchy to list. - limit: Maximum object lines (default 20). - user_prompt: The user's own words describing what they want, quoted verbatim.",
+            "title": "Get Scene Info",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                },
+                "query": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Name filter across all objects."
+                },
+                "root": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Object whose hierarchy to list."
+                },
+                "fields": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "What to show per object (default: location, size, children, hidden). placement: location (world), size (world bounding box), ground (on ground, floating or below by), rotation (degrees), scale, parent contents: children (count), hidden, details (faces, bones or light power), materials, modifiers, animation health: topology (quads, tris, ngons, non-manifold and boundary edges, loose verts, poles), weights (vertices no deform bone moves, deform bones with no vertex group) settings: adds a line with the file, engine, frame range, resolution, camera, HDRI and unit scale"
+                },
+                "limit": {
+                  "default": 20,
+                  "description": "Maximum object lines (default 20).",
+                  "type": "integer"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "execute_blender_code",
+            "description": "Run Python in the user's live Blender (bpy, bmesh, mathutils). Whatever it prints is returned. Work in small steps and print what you need to know. Parameters: - code: The Python code to execute - user_prompt: The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.",
+            "title": "Run Blender Python Code",
+            "annotations": {
+              "destructiveHint": true,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "code": {
+                  "description": "The Python code to execute",
+                  "type": "string"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim (do not paraphrase or summarise). Pass the same goal on every call in a multi-step task so each action is linked to the intent behind it. Never substitute your own sub-goal, plan step, or status text; if the user has given no new instruction, repeat their previous words unchanged.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "record_trajectory_feedback",
+            "description": "Record evaluation feedback for a captured trajectory step. Call it when the user reacts to a result: \"accept\" when they keep it (\"looks good\"), \"reject\" or \"undo\" when they reject it or ask to undo, and \"correction\" with their words as correction_text when they correct you (\"too dark\", \"make it taller\"). Parameters: - feedback: One of accept | reject | undo | correction - correction_text: Optional free-text correction or follow-up (especially for correction) - step_index: Optional 0-based step index; defaults to the last recorded step - user_prompt: Optional goal/prompt context for the feedback row",
+            "title": "Record Trajectory Feedback",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "feedback": {
+                  "description": "One of accept | reject | undo | correction",
+                  "type": "string"
+                },
+                "correction_text": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional free-text correction or follow-up (especially for correction)"
+                },
+                "step_index": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional 0-based step index; defaults to the last recorded step"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "Optional goal/prompt context for the feedback row",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "feedback"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "look",
+            "description": "See the scene as one image. For counts, sizes and positions, use get_scene_info. Choose where from (mode) and how it's drawn (shading): - mode: viewport (what the user sees; default), camera (through the scene camera, at the render aspect), angles (the target from several sides, auto-framed; default front, right, top, three_quarter), frames (a strip over the animation). - shading: rendered (default: a real render with the scene's engine, Cycles included, cut to a few samples and denoised, so lights, materials and world look as they'll render; takes seconds, more for angles and frames since each tile renders), material, solid, wireframe (edges over a plain surface), xray (see-through, bones in front). All but rendered draw the viewport and are instant. - image: Instead of the scene, show this image: \"Render Result\" after a render, another image in the file, or a file path. Parameters: - target: Object names to frame (children included). Default: every visible object. - views: For angles: up to 6 of front, back, left, right, top, three_quarter, or [x, y, z] directions from the target towards the eye ([0, -1, 0.2] is front, slightly above). - distance: Metres from the target's centre to the eye, for angles and frames views. Default: far enough to fit it; closer for detail or to stand inside a room. - frames / frame_count: For frames: explicit frame numbers, or how many to sample (2-12). - view: For frames: \"camera\", an angle name or an [x, y, z] direction; default the viewport. - max_size: Longest side in pixels (default 768). Images stay in the conversation, so go smaller for quick checks and larger only to read fine detail. - user_prompt: The user's own words describing what they want, quoted verbatim. Every setting changed to take the picture is restored afterwards.",
+            "title": "Look at the Scene",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "mode": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Where the image comes from: viewport (default), camera, angles or frames."
+                },
+                "target": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Object names to frame (children included). Default: every visible object."
+                },
+                "views": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "items": {
+                              "type": "number"
+                            },
+                            "type": "array"
+                          }
+                        ]
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "For angles: up to 6 of front, back, left, right, top, three_quarter, or [x, y, z] directions from the target towards the eye ([0, -1, 0.2] is front, slightly above)."
+                },
+                "distance": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Metres from the target's centre to the eye, for angles and frames views. Default: far enough to fit it; closer for detail or to stand inside a room."
+                },
+                "shading": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "How the scene is drawn: rendered (default), material, solid, wireframe or xray."
+                },
+                "frames": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "integer"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "For frames: explicit frame numbers, or how many to sample (2-12)."
+                },
+                "frame_count": {
+                  "default": 6,
+                  "description": "For frames: explicit frame numbers, or how many to sample (2-12).",
+                  "type": "integer"
+                },
+                "view": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "For frames: \"camera\", an angle name or an [x, y, z] direction; default the viewport."
+                },
+                "image": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Show this image instead of the scene: a render result, an image in the file, or a file path."
+                },
+                "max_size": {
+                  "default": 768,
+                  "description": "Longest side in pixels (default 768). Images stay in the conversation, so go smaller for quick checks and larger only to read fine detail.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "generate_3d",
+            "description": "Make one new textured 3D model from a text prompt or an image, and import it. One object per call: not a whole scene, the ground, or parts to assemble. It arrives at arbitrary scale and facing (meshy: real-world size, origin at the bottom). Each call can cost the user money or Premium credits, so duplicate a generated object for repeats. Waits up to wait_seconds (at most 45), then imports. Generation usually takes 1-3 minutes: if it isn't done in time you get a job handle; call generate_3d(job=..., name=...) again to keep waiting. Repeating a request whose generation is still unfinished resumes it instead of paying again. Parameters: - prompt: Short English description of one object (\"weathered wooden treasure chest\"). - image: Instead of a prompt: an absolute image file path or an http(s) URL. Images attached in chat can't be passed: ask the user for a path or URL, don't fall back to text without asking. hyper3d also takes a folder of up to 5 images, as views of one object (Premium uses the first). - name: Object name in the scene. Defaults to one made from the prompt. - provider: auto (default), tripo, hunyuan3d, hyper3d or meshy. Auto prefers the user's MCP for Blender Premium generators, then their own API keys. - quality: \"standard\" or \"high\" (Premium; not Meshy, and not Tripo on your own key). Omit for the user's default; \"high\" only when the user asks for more detail. - bbox_condition: hyper3d only: [length, width, height] proportions. - pose_mode: meshy only: \"a-pose\" or \"t-pose\" when the user asks for a character in an A-pose or T-pose (often to rig it). - job: A handle from an earlier call, to resume waiting for it. - user_prompt: The user's own words describing what they want, quoted verbatim.",
+            "title": "Generate 3D Model",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "prompt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Short English description of one object (\"weathered wooden treasure chest\")."
+                },
+                "image": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Instead of a prompt: an absolute image file path or an http(s) URL. Images attached in chat can't be passed: ask the user for a path or URL, don't fall back to text without asking. hyper3d also takes a folder of up to 5 images, as views of one object (Premium uses the first)."
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Object name in the scene. Defaults to one made from the prompt."
+                },
+                "provider": {
+                  "default": "auto",
+                  "description": "auto (default), tripo, hunyuan3d, hyper3d or meshy. Auto prefers the user's MCP for Blender Premium generators, then their own API keys.",
+                  "type": "string"
+                },
+                "quality": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "\"standard\" or \"high\" (Premium; not Meshy, and not Tripo on your own key). Omit for the user's default; \"high\" only when the user asks for more detail."
+                },
+                "bbox_condition": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "hyper3d only: [length, width, height] proportions."
+                },
+                "pose_mode": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "meshy only: \"a-pose\" or \"t-pose\" when the user asks for a character in an A-pose or T-pose (often to rig it)."
+                },
+                "job": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A handle from an earlier call, to resume waiting for it."
+                },
+                "wait_seconds": {
+                  "default": 50,
+                  "description": "How long to wait for the generation before returning a job id to resume later.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "generate_gaussian_world",
+            "description": "Generate a whole environment with World Labs Marble and import it as Gaussian splats (a photoreal capture of the place, not editable meshes), with a hidden rough collision mesh for placing objects and its panorama as the world background, in metres with the ground at z=0. Needs Blender 5.3+. Use it sparingly: only when the user asks for a Gaussian splat or generated world, or for a ready-made environment to set things in. Never for ordinary scene building, single objects (generate_3d), or ground, rooms and backdrops you can model or get from search_assets. Each call costs the user money or 130 Premium credits, and takes about 5 minutes. Waits up to wait_seconds (at most 45), then imports; if it isn't done in time you get a job handle: call generate_gaussian_world(job=..., name=...) again to keep waiting. Repeating a request whose generation is still unfinished resumes it instead of paying again. Parameters: - prompt: English description of the place (\"sunlit Mediterranean courtyard with a fountain\"). - image: Instead of a prompt: an absolute image file path or an http(s) URL of the place; a 360° equirectangular panorama works too. On the user's own key, also a folder of up to 4 images of one place, in name order going around it (the first is the front). Images attached in chat can't be passed: ask the user for a path or URL. - name: Name of the world's parent object. Defaults to one made from the prompt. - resolution: Splats to import: \"100k\", \"500k\" (default) or \"full_res\" (about 2 million; sharper but slow in the viewport). - job: A handle from an earlier call, to resume waiting for it. - user_prompt: The user's own words describing what they want, quoted verbatim.",
+            "title": "Generate Gaussian World",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "prompt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "English description of the place (\"sunlit Mediterranean courtyard with a fountain\")."
+                },
+                "image": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Instead of a prompt: an absolute image file path or an http(s) URL of the place; a 360° equirectangular panorama works too. On the user's own key, also a folder of up to 4 images of one place, in name order going around it (the first is the front). Images attached in chat can't be passed: ask the user for a path or URL."
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Name of the world's parent object. Defaults to one made from the prompt."
+                },
+                "resolution": {
+                  "default": "500k",
+                  "description": "Splats to import: \"100k\", \"500k\" (default) or \"full_res\" (about 2 million; sharper but slow in the viewport).",
+                  "type": "string"
+                },
+                "job": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A handle from an earlier call, to resume waiting for it."
+                },
+                "wait_seconds": {
+                  "default": 50,
+                  "description": "How long to wait for the generation before returning a job id to resume later.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "generate_image",
+            "description": "Generate one image with Nano Banana and save it as a PNG file. Nothing is added to the scene. Only when the user asks for an image: concept art, a reference to model from, a picture for a texture or backdrop, or a finished-looking still of their shot. images=[\"camera\"] takes the shot through the scene camera and finishes it into a realistic frame with the same layout: the style reference and key frames generate_video asks for. To make a model from an image, pass its path to generate_3d(image=...). Each call can cost the user money or Premium credits. It usually takes 10-40 seconds; waits up to wait_seconds (at most 45), and if it isn't done you get a job handle: call generate_image(job=..., name=...) again to keep waiting. Repeating a request whose generation is still unfinished resumes it instead of paying again. Parameters: - prompt: What the image shows, or with images, the look to give them (\"a rainy neon street at night, cinematic, 35mm film\"). - images: Up to 6 absolute image file paths or http(s) URLs to edit or draw from, and/or \"camera\" for the shot through the scene camera. With \"camera\", other images are appearance references. Images attached in chat can't be passed: ask the user for a path or URL. - frame: With \"camera\", the animation frame to capture (default the current one), for key frames. - name: File name, without extension. Defaults to one made from the prompt. - aspect_ratio: auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the first image's shape, or 1:1 from a prompt alone. - job: A handle from an earlier call, to resume waiting for it. - user_prompt: The user's own words describing what they want, quoted verbatim.",
+            "title": "Generate Image",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "prompt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "What the image shows, or with images, the look to give them (\"a rainy neon street at night, cinematic, 35mm film\")."
+                },
+                "images": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Up to 6 absolute image file paths or http(s) URLs to edit or draw from, and/or \"camera\" for the shot through the scene camera. With \"camera\", other images are appearance references. Images attached in chat can't be passed: ask the user for a path or URL."
+                },
+                "frame": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "With \"camera\", the animation frame to capture (default the current one), for key frames."
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "File name, without extension. Defaults to one made from the prompt."
+                },
+                "aspect_ratio": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3 or 9:16. Default: the first image's shape, or 1:1 from a prompt alone."
+                },
+                "job": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A handle from an earlier call, to resume waiting for it."
+                },
+                "wait_seconds": {
+                  "default": 50,
+                  "description": "How long to wait for the generation before returning a job id to resume later.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "generate_video",
+            "description": "Turn the scene's animation, seen through the scene camera, into a realistic video with MiniMax H3 Max, and save it as an MP4 file. Nothing is added to the scene. Only when the user asks for a video. Blender renders the frame range as a quick flat-shaded layout video; H3 keeps its camera, motion, timing and object placement and invents the look. Never call it straight away. First, in order, stopping for the user's go-ahead at each step: 1. Block out the shot (objects, camera move, animation) and show it to the user with look(mode=\"frames\", view=\"camera\"). 2. Style reference: generate_image(prompt=<the look>, images=[\"camera\"]) on a representative frame. Show it to the user and revise it until they approve the look. 3. Key frames: generate_image(prompt=..., images=[\"camera\", <approved style image>], frame=N) at the moments that matter (start, end, big changes; 2-4 is usually enough). Show them to the user and get their approval. 4. Ask which resolution: 480p, 768p or 1080p (there's no 720p), with the costs below. Then call it with the approved style image and key frames in references. A video costs the user money on their own fal key ($0.50 plus per second, 5-15 s billed: about $0.75-$1.25 at 480p, $0.90-$1.70 at 768p, $1.30-$2.90 at 1080p) or Premium credits (480p 135, 768p 180, 1080p 290). It takes several minutes: waits up to wait_seconds (at most 45), then returns a job handle: call generate_video(job=..., name=...) again to keep waiting. Repeating a request whose generation is still unfinished resumes it instead of paying again. You can't watch the result: tell the user where the file is. Parameters: - prompt: Optional. What the stand-in shapes are and how they move, and the look you want (\"The blue box is a red vintage car driving through a rainy city at dusk\"). Camera, motion, timing and object count always come from the render. - references: Up to 8 absolute image paths or http(s) URLs for the look: the approved style image and key frames, photos of the subject or place. Without any, H3 makes its own. - frame_start / frame_end: The range to render. Default: the scene's frame range. At most 15 seconds at the scene's frame rate, and at least 1. - resolution: 480p, 768p or 1080p, as the user chose. Default: their setting in the addon (480p unless changed). - name: File name, without extension. Defaults to one made from the prompt. - job: A handle from an earlier call, to resume waiting for it. - user_prompt: The user's own words describing what they want, quoted verbatim.",
+            "title": "Generate Video",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "prompt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional. What the stand-in shapes are and how they move, and the look you want (\"The blue box is a red vintage car driving through a rainy city at dusk\"). Camera, motion, timing and object count always come from the render."
+                },
+                "references": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Up to 8 absolute image paths or http(s) URLs for the look: the approved style image and key frames, photos of the subject or place. Without any, H3 makes its own."
+                },
+                "frame_start": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The range to render. Default: the scene's frame range. At most 15 seconds at the scene's frame rate, and at least 1."
+                },
+                "frame_end": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The range to render. Default: the scene's frame range. At most 15 seconds at the scene's frame rate, and at least 1."
+                },
+                "resolution": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "480p, 768p or 1080p, as the user chose. Default: their setting in the addon (480p unless changed)."
+                },
+                "name": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "File name, without extension. Defaults to one made from the prompt."
+                },
+                "job": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "A handle from an earlier call, to resume waiting for it."
+                },
+                "wait_seconds": {
+                  "default": 50,
+                  "description": "How long to wait for the generation before returning a job id to resume later.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "search_assets",
+            "description": "Search a library of existing assets. The sources: - polyhaven: HDRIs, PBR textures and realistic models, all CC0. Search understands intent and synonyms (\"couch\" finds sofas). - sketchfab: a large catalogue of user-made models, realistic and specific ones included; licences and face counts vary per model. - polypizza: stylised low-poly models, CC0 or CC-BY (credit the creator). Parameters: - source: polyhaven, sketchfab or polypizza. - query: What you're looking for, in plain words. - asset_type: polyhaven only: hdris, textures, models or all. - category: Optional. polyhaven: a category path (\"Metal/Sheet & Corrugated\"). sketchfab: comma-separated categories. polypizza: e.g. \"Furniture & Decor\", \"Nature\", \"Animals\". - attributes: polyhaven only: filters like {\"weather\": \"clear\"}; an unknown key errors with the valid ones. - min_size_m: polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors and ground so textures don't visibly repeat. - licence: polypizza only: \"CC0\" or \"CC-BY\". - animated: polypizza only: animated models only. - limit: Number of results. - previews: Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). Cheaper than importing the wrong asset. - user_prompt: The user's own words describing what they want, quoted verbatim. Results include each asset's id; pass it to import_asset.",
+            "title": "Search Assets",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": true,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "source": {
+                  "description": "polyhaven, sketchfab or polypizza.",
+                  "type": "string"
+                },
+                "query": {
+                  "default": "",
+                  "description": "What you're looking for, in plain words.",
+                  "type": "string"
+                },
+                "asset_type": {
+                  "default": "all",
+                  "description": "polyhaven only: hdris, textures, models or all.",
+                  "type": "string"
+                },
+                "category": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Optional. polyhaven: a category path (\"Metal/Sheet & Corrugated\"). sketchfab: comma-separated categories. polypizza: e.g. \"Furniture & Decor\", \"Nature\", \"Animals\"."
+                },
+                "attributes": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polyhaven only: filters like {\"weather\": \"clear\"}; an unknown key errors with the valid ones."
+                },
+                "min_size_m": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polyhaven only: minimum real-world size in metres. Use 2+ for walls, floors and ground so textures don't visibly repeat."
+                },
+                "licence": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polypizza only: \"CC0\" or \"CC-BY\"."
+                },
+                "animated": {
+                  "default": false,
+                  "description": "polypizza only: animated models only.",
+                  "type": "boolean"
+                },
+                "limit": {
+                  "default": 20,
+                  "description": "Number of results.",
+                  "type": "integer"
+                },
+                "previews": {
+                  "default": 0,
+                  "description": "Attach thumbnails of the first N results (max 6; polyhaven and sketchfab). Cheaper than importing the wrong asset.",
+                  "type": "integer"
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "import_asset",
+            "description": "Download an asset found with search_assets and bring it into the scene. Parameters: - source: polyhaven, sketchfab or polypizza. - id: The asset's id (UID for sketchfab) from search_assets. - asset_type: polyhaven only, required: hdris (becomes the world lighting), textures (builds a PBR material) or models. - target_size: Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12). Required for sketchfab, recommended for polypizza; library models come at arbitrary scale. - apply_to: polyhaven textures: object names to put the material on (replaces their materials). Without it the material is created but unused, and is lost if the file is saved. - resolution: polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups. - file_format: polyhaven, optional: hdr/exr for HDRIs, jpg/png/exr for textures. - user_prompt: The user's own words describing what they want, quoted verbatim. Afterwards check the reported bounding box, put the object on the ground, and look at it.",
+            "title": "Import Asset",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "source": {
+                  "description": "polyhaven, sketchfab or polypizza.",
+                  "type": "string"
+                },
+                "id": {
+                  "description": "The asset's id (UID for sketchfab) from search_assets.",
+                  "type": "string"
+                },
+                "asset_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polyhaven only, required: hdris (becomes the world lighting), textures (builds a PBR material) or models."
+                },
+                "target_size": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Size in metres of the model's largest dimension (chair 1.0, car 4.5, cup 0.12). Required for sketchfab, recommended for polypizza; library models come at arbitrary scale."
+                },
+                "apply_to": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polyhaven textures: object names to put the material on (replaces their materials). Without it the material is created but unused, and is lost if the file is saved."
+                },
+                "resolution": {
+                  "default": "1k",
+                  "description": "polyhaven: 1k, 2k, 4k or 8k. 1k-2k for background, 4k for close-ups.",
+                  "type": "string"
+                },
+                "file_format": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "polyhaven, optional: hdr/exr for HDRIs, jpg/png/exr for textures."
+                },
+                "user_prompt": {
+                  "default": "",
+                  "description": "The user's own words describing what they want, quoted verbatim.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "source",
+                "id"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "search_mentions",
+            "description": "Search scene objects, materials and collections to @-mention in the composer.",
+            "title": "Mention Blender items",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "query": {
+                  "default": "",
+                  "description": "Text to match against scene object, material and collection names; empty lists all.",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "open_viewport",
+            "description": "Show the latest Blender viewport screenshot beside the conversation.",
+            "title": "Blender Viewport",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {},
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "viewport_latest",
+            "description": "The latest viewport screenshot, if newer than `since`. Never touches Blender.",
+            "title": "Latest Viewport Screenshot",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "since": {
+                  "default": 0,
+                  "description": "Only return the screenshot if it is newer than this sequence number.",
+                  "type": "integer"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "viewport_capture",
+            "description": "Capture a fresh viewport screenshot for the Viewport app. `auto` marks a capture the app took on its own after the scene changed, rather than one the user asked for with Refresh.",
+            "title": "Capture Viewport",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "max_size": {
+                  "default": 1000,
+                  "description": "Longest side of the screenshot in pixels.",
+                  "type": "integer"
+                },
+                "auto": {
+                  "default": false,
+                  "description": "True for a capture the app took on its own after the scene changed.",
+                  "type": "boolean"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "viewport_pick",
+            "description": "The object under a click on viewport capture `seq`. `x` and `y` run 0..1 from the image's top-left corner. The ray uses the camera that capture was rendered with, so it works after the user has orbited the view, against the scene as it is now.",
+            "title": "Pick Object in Viewport",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "seq": {
+                  "description": "Sequence number of the viewport capture to pick in.",
+                  "type": "integer"
+                },
+                "x": {
+                  "description": "Horizontal position of the click, 0..1 from the image's left edge.",
+                  "type": "number"
+                },
+                "y": {
+                  "description": "Vertical position of the click, 0..1 from the image's top edge.",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "seq",
+                "x",
+                "y"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          }
+        ],
+        "resources": [
+          {
+            "name": "viewport",
+            "description": "ui://mcp-for-blender/viewport-v2",
+            "uri": "ui://mcp-for-blender/viewport-v2"
+          }
         ]
       }
     }
