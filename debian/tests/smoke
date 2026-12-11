@@ -1,0 +1,17 @@
+#!/bin/sh
+# DEP-8 smoke test: spawn the real installed binary, perform the MCP
+# handshake, and print the tools/resources/prompts it serves. A broken
+# runtime dependency (python3-fastmcp, python3-mcp, ...) makes the server
+# process crash on import, which fails the probe with a non-zero exit.
+set -e
+
+# server probe loads mcprack's Flask app, so it needs an acceptable
+# SECRET_KEY even without a catalog entry; keep the test isolated from the
+# host's production configuration.
+SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export SECRET_KEY
+unset SECRET_KEY_FALLBACKS
+export SQLALCHEMY_DATABASE_URI=sqlite:///:memory:
+export PYTHONPATH=/usr/lib/mcprack
+
+python3 -m mcprack server probe /usr/bin/mcp-server-blender --set-env BLENDER_MCP_READ_ONLY=true

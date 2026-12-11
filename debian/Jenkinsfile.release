@@ -1,0 +1,207 @@
+#!groovy
+
+// Current version of this Pipeline https://github.com/VitexSoftware/BuildImages/blob/main/Test/Jenkinsfile
+
+// Restricted to debian:trixie only: this pyproject-only (no setup.py) package
+// fails on other distros' toolchains (dh-python/pybuild there falls back to
+// the legacy setuptools plugin instead of the pyproject plugin, producing an
+// UNKNOWN-0.0.0 wheel) - the same known issue seen on python-anyio. trixie is
+// what's actually needed for the mcprack build; re-enable the other
+// distros' toolchains once that issue is sorted out.
+String[] distributions = [
+			// 'debian:bookworm', // Disabled: pending toolchain fix, not needed right now.
+			'debian:trixie',
+			'debian:forky',
+			// 'ubuntu:jammy', // Disabled: pending toolchain fix, not needed right now.
+			// 'ubuntu:noble', // Disabled: pending toolchain fix, not needed right now.
+			// 'ubuntu:resolute', // Disabled: pending toolchain fix, not needed right now.
+]
+
+String vendor = 'vitexsoftware'
+//String distroFamily = ''
+
+properties([
+    copyArtifactPermission('*'),
+    buildBlocker(
+        useBuildBlocker: true,
+        blockLevel: 'GLOBAL',
+        scanQueueFor: 'ALL',
+        blockingJobs: '♻️ repo.mutiflexi.eu'
+    )
+])
+node() {
+    ansiColor('xterm') {
+        stage('SCM Checkout') {
+            sh 'sudo chown -R jenkins:jenkins . 2>/dev/null || true'
+            checkout scm
+            // Checked out once here; every parallel branch below unstashes
+            // this instead of hitting GitHub again, so a wide build matrix
+            // costs one clone instead of one per branch.
+            stash name: 'src', useDefaultExcludes: false
+        }
+    }
+}
+
+def branches = [:]
+distributions.each { distro ->
+    branches[distro] = {
+        def distroName = distro
+        println  "Dist:" + distroName
+
+        def dist = distroName.split(':')
+        def distroFamily = dist[0]
+        def distroCode = dist[1]
+        def buildImage = ''
+        def artifacts = []
+        def buildVer = ''
+
+        // /var/lib/jenkins is shared over NFS by the nodes (Jenkins, boys) that lock a workspace
+        // separately: two branches of one build could get the same directory and clobber each
+        // other's checkout (AccessDeniedException on .git). Own directory per branch.
+        node {
+            ws('branches/' + env.JOB_NAME.replace('/', '_') + '_' + distroCode + '_' + env.BUILD_NUMBER) {
+            ansiColor('xterm') {
+                stage('Checkout ' + distroName) {
+                    sh 'sudo chown -R jenkins:jenkins . 2>/dev/null || true'
+                    // The first branch shares the SCM Checkout workspace and its read-only
+                    // .git packs cannot be overwritten by unstash. Empty the directory in
+                    // place (deleteDir() races with delayed unlink on NFS workspaces).
+                    sh 'find . -mindepth 1 -delete 2>/dev/null || true'
+                    unstash 'src'
+                    buildImage = docker.image(vendor + '/' + distro)
+                }
+                stage('Build ' + distroName) {
+                    buildImage.inside {
+                        // Git operations run inside the container to avoid index.lock conflicts
+                        // when multiple parallel branches share the same Jenkins agent node.
+                        sh 'git checkout debian/changelog'
+                        def version = sh(
+                            script: 'dpkg-parsechangelog --show-field Version',
+                            returnStdout: true
+                        ).trim()
+                        buildVer = version + '.' + env.BUILD_NUMBER + '~' + distroCode
+                        // Set unique build directories for this parallel build to avoid conflicts
+                        def uniqueBuildId = env.BUILD_NUMBER + '-' + distroCode + '-' + env.EXECUTOR_NUMBER
+                        sh '''
+                            export DH_INTERNAL_BUILDDIR="/tmp/debhelper-build-''' + uniqueBuildId + '''"
+                            export TMPDIR="/tmp/build-''' + uniqueBuildId + '''"
+                            mkdir -p "$DH_INTERNAL_BUILDDIR" "$TMPDIR"
+                        '''
+                        withEnv(["BUILDVER=${buildVer}"]) {
+                            sh 'dch -b -v "$BUILDVER" "$BUILD_TAG"'
+                        }
+                        sh 'sudo apt-get update --allow-releaseinfo-change'
+                        sh 'sudo chown jenkins:jenkins ..'
+                        sh 'sudo rm -rf debian/$(dpkg-parsechangelog --show-field Source)/ debian/.debhelper/ debian/tmp/'
+                        sh '''
+                            export DH_INTERNAL_BUILDDIR="/tmp/debhelper-build-''' + uniqueBuildId + '''"
+                            export TMPDIR="/tmp/build-''' + uniqueBuildId + '''"
+                            debuild-pbuilder -r"sudo -E" -i -us -uc -b
+                        '''
+                        sh '''
+                            mkdir -p $WORKSPACE/dist/debian/
+                            rm -rf $WORKSPACE/dist/debian/*
+                            while read -r deb _; do
+                                case "$deb" in -*) continue;; esac
+                                [ -n "$deb" ] || continue
+                                mv -- "../$deb" "$WORKSPACE/dist/debian/"
+                            done < debian/files
+                        '''
+                        artifacts = sh (
+                            script: "cat debian/files | awk '{print \$1}'",
+                            returnStdout: true
+                        ).trim().split('\n')
+                    }
+                }
+
+                stage('Test ' + distroName) {
+                    buildImage.inside {
+                        def debconf_debug = 0 //Set to "5" or "developer" to debug debconf
+                        sh 'cd $WORKSPACE/dist/debian/ ; dpkg-scanpackages . /dev/null > Packages; gzip -9c Packages > Packages.gz; cd $WORKSPACE'
+                        sh 'echo "deb [trusted=yes] file://///$WORKSPACE/dist/debian/ ./" | sudo tee /etc/apt/sources.list.d/local.list'
+                        sh 'sudo apt-get update --allow-releaseinfo-change'
+                        sh 'echo "INSTALATION"'
+
+                        def installOrder = []
+
+                        def sorted_artifacts = artifacts.toList()
+
+                        // If installOrder is empty, install all produced packages
+                        if (installOrder.isEmpty()) {
+                            sorted_artifacts.each { deb_file ->
+                                if (deb_file.endsWith('.deb')) {
+                                    def pkgName = deb_file.tokenize('/')[-1].replaceFirst(/_.*/, '')
+                                    if (!(pkgName ==~ /^[a-z0-9][a-z0-9+.\-]+$/)) { error("Invalid package name: ${pkgName}") }
+                                    withEnv(["PKG=${pkgName}"]) {
+                                        sh 'echo "Installing $PKG on $(lsb_release -sc)"'
+                                        sh 'sudo DEBIAN_FRONTEND=noninteractive apt-get -y install "$PKG"'
+                                    }
+                                }
+                            }
+                        } else {
+                            // Install packages in specified order
+                            installOrder.each { pkgPrefix ->
+                                def debFile = null
+                                for (item in sorted_artifacts) {
+                                    def itemStr = item.toString()
+                                    if (itemStr.startsWith(pkgPrefix) && itemStr.endsWith('.deb')) {
+                                        debFile = itemStr
+                                        break
+                                    }
+                                }
+                                if (debFile) {
+                                    def pkgName = debFile.tokenize('/')[-1].replaceFirst(/_.*/, '')
+                                    if (!(pkgName ==~ /^[a-z0-9][a-z0-9+.\-]+$/)) { error("Invalid package name: ${pkgName}") }
+                                    withEnv(["PKG=${pkgName}"]) {
+                                        sh 'echo "Installing $PKG on $(lsb_release -sc)"'
+                                        sh 'sudo DEBIAN_FRONTEND=noninteractive apt-get -y install "$PKG"'
+                                    }
+                                }
+                            }
+                        }
+                        sh 'sudo rm -f /etc/apt/sources.list.d/local.list'
+                    }
+                }
+                stage('Archive artifacts ' + distroName ) {
+                    // Only run if previous stages (Build and Test) succeeded
+                    buildImage.inside {
+                        // Archive all produced artifacts listed in debian/files
+                        artifacts.each { deb_file ->
+                            println "Archiving artifact: " + deb_file
+                            archiveArtifacts artifacts: 'dist/debian/' + deb_file
+                        }
+
+                        // Cleanup: remove any produced files named in debian/files
+                        // Try both the dist location and any potential original locations referenced by debian/files
+                        def uniqueBuildId = env.BUILD_NUMBER + '-' + distroCode + '-' + env.EXECUTOR_NUMBER
+                        sh '''
+                            set -e
+                            if [ -f debian/files ]; then
+                              while read -r file _; do
+                                [ -n "$file" ] || continue
+                                rm -f "dist/debian/$file" || true
+                                rm -f "../$file" || true
+                                rm -f "$WORKSPACE/$file" || true
+                              done < debian/files
+                            fi
+                            # Cleanup temporary build directories
+                            rm -rf "/tmp/debhelper-build-''' + uniqueBuildId + '''" || true
+                            rm -rf "/tmp/build-''' + uniqueBuildId + '''" || true
+                        '''
+                    }
+                }
+            }
+            // branch done: leave no checkout behind (root-owned files from the container too)
+            sh 'sudo rm -rf "$WORKSPACE"/* "$WORKSPACE"/.[!.]* 2>/dev/null || true'
+            }
+        }
+    }
+}
+
+parallel branches
+
+node('aptly') {
+    stage('Publish to Aptly') {
+	publishDebToAptly()
+    }
+}

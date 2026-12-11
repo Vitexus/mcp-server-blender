@@ -1,0 +1,4 @@
+mcp-server-blender: no-manual-page [usr/bin/mcp-server-blender]
+mcp-server-blender: no-manual-page [usr/bin/mcp-for-blender]
+mcp-server-blender: no-manual-page [usr/bin/blender-mcp]
+mcp-server-blender: initial-upload-closes-no-bugs [usr/share/doc/mcp-server-blender/changelog.Debian.gz:1]

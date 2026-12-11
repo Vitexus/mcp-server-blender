@@ -3,7 +3,7 @@ Maintainer: Vítězslav Dvořák <info@vitexsoftware.cz>
 Section: utils
 Priority: optional
 Standards-Version: 4.7.0
-Homepage: https://github.com/ahujasid/blender-mcp
+Homepage: https://github.com/Vitexus/mcp-server-blender
 Build-Depends: debhelper-compat (= 13),
                dh-python,
                pybuild-plugin-pyproject,
@@ -18,11 +18,23 @@ Package: mcp-server-blender
 Architecture: all
 Depends: ${misc:Depends},
          ${python3:Depends},
-         python3-fastmcp (>= 2.0.0),
+         python3-fastmcp (>= 4.1.4),
+         python3-mcp,
          python3-httpx
 Description: Blender integration through the Model Context Protocol
  This package provides an MCP (Model Context Protocol) server that
  exposes Blender's scene manipulation, object creation and rendering
  capabilities to MCP-compatible AI assistants.
  .
- This is an application, installed as the blender-mcp command.
+ This is an application, installed as the mcp-server-blender command
+ (the older name blender-mcp stays available as a compatibility symlink).
+
+Package: mcprack-mcp-server-blender
+Architecture: all
+Depends: ${misc:Depends},
+         mcprack (>= 1.6.0),
+         mcp-server-blender (= ${binary:Version})
+Description: Registers Blender MCP server into the mcprack catalog
+ Companion package for mcp-server-blender. Installing it registers
+ the mcp-server-blender binary as an available MCP server in the local
+ mcprack instance; removing it unregisters it again.

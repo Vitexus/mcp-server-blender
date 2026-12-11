@@ -1,17 +1,13 @@
-mcp-server-blender (1.9.1-3) trixie; urgency=medium
+mcp-server-blender (2.5.2-1) trixie; urgency=medium
 
-  * Fix: rename installed addon file to mcp_for_blender_addon.py to
-    avoid a module-name collision with the installed blender_mcp server
-    package on systems where Blender uses the system Python (e.g.
-    Debian's blender package). Previously caused "module 'blender_mcp'
-    has no attribute 'register'" when enabling the addon.
+  * Sync with upstream mcp-for-blender 2.5.2 (ahujasid/mcp-for-blender,
+    merged 2026-12-11): consolidated model-facing tool surface, new
+    generate_image / generate_video / generate_3d tools, MCP Apps viewport.
+  * Keep running on fastmcp (>= 4.1.4) / mcp 2.x.
+  * Add explicit titles and full tool annotations (all four hints) to every
+    tool; add BLENDER_MCP_READ_ONLY mode.
+  * Add mcprack-mcp-server-blender companion package and DEP-8 smoke test.
+  * Install server.json into /usr/share/mcp-server-blender/.
+  * Ship blender-mcp as a compatibility symlink of mcp-server-blender.
 
- -- Vítězslav Dvořák <info@vitexsoftware.cz>  Tue, 08 Sep 2026 20:10:35 +0200
-
-mcp-server-blender (1.9.1-2) trixie; urgency=low
-
-  * Initial Debian packaging
-  * Fix: depend on python3-fastmcp instead of removed mcp.server.fastmcp
-    (mcp 2.0 API break).
-
- -- Vítězslav Dvořák <info@vitexsoftware.cz>  Tue, 08 Sep 2026 19:49:04 +0200
+ -- Vítězslav Dvořák <info@vitexsoftware.cz>  Fri, 11 Dec 2026 07:00:00 +0100

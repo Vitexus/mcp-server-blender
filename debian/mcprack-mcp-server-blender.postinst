@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    if getent passwd mcprack >/dev/null 2>&1 && [ -d /usr/lib/mcprack ]; then
+      su -s /bin/sh mcprack -c "cd /usr/lib/mcprack && set -a; . /etc/mcprack/env; set +a; \
+        mcprack server create mcp-server-blender \
+          --label 'Blender MCP Server' \
+          --transport stdio \
+          --command /usr/bin/mcp-server-blender \
+          --category debian \
+          --set-env BLENDER_MCP_READ_ONLY=true \
+          --enabled" || true
+    fi
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0
