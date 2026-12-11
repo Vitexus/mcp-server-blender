@@ -2,23 +2,33 @@
 
 // Current version of this Pipeline https://github.com/VitexSoftware/BuildImages/blob/main/Test/Jenkinsfile
 
-// Restricted to debian:trixie only: this pyproject-only (no setup.py) package
-// fails on other distros' toolchains (dh-python/pybuild there falls back to
-// the legacy setuptools plugin instead of the pyproject plugin, producing an
-// UNKNOWN-0.0.0 wheel) - the same known issue seen on python-anyio. trixie is
-// what's actually needed for the mcprack build; re-enable the other
-// distros' toolchains once that issue is sorted out.
 String[] distributions = [
-			// 'debian:bookworm', // Disabled: pending toolchain fix, not needed right now.
 			'debian:trixie',
-			'debian:forky',
-			// 'ubuntu:jammy', // Disabled: pending toolchain fix, not needed right now.
-			// 'ubuntu:noble', // Disabled: pending toolchain fix, not needed right now.
-			// 'ubuntu:resolute', // Disabled: pending toolchain fix, not needed right now.
+			// Dependencies (python3-aioimaplib, python3-aiosmtplib, python3-mcp, ...)
+			// are only available in repo.vitexsoftware.com for trixie — same
+			// constraint as abraflexi-mcp-server and the other MCP packages.
 ]
 
 String vendor = 'vitexsoftware'
 //String distroFamily = ''
+
+// Ensure repo.vitexsoftware.com exposes the Aptly "backports" component.
+// publishDebToAptly routes override packages there (see backportsPkgs in
+// DebianRepository/vars/publishDebToAptly.groovy). Runtime deps of this
+// package — notably python3-starlette and python3-jsonschema via
+// python3-mcp — exist only in that component, not in Debian/Ubuntu main.
+def ensureVitexBackports = '''
+    set -eu
+    list=/etc/apt/sources.list.d/vitexsoftware.list
+    if [ -f "$list" ] && grep -q repo.vitexsoftware "$list"; then
+        if ! grep -Eq '(^|[[:space:]])backports([[:space:]]|$)' "$list"; then
+            sudo sed -i -E 's/([[:space:]]main)([[:space:]]|$)/\\1 backports\\2/' "$list"
+        fi
+        echo "VitexSoftware APT sources:"; cat "$list"
+    else
+        echo "WARNING: $list missing or has no repo.vitexsoftware entry" >&2
+    fi
+'''
 
 properties([
     copyArtifactPermission('*'),
@@ -31,14 +41,13 @@ properties([
 ])
 node() {
     ansiColor('xterm') {
-        stage('SCM Checkout') {
-            sh 'sudo chown -R jenkins:jenkins . 2>/dev/null || true'
-            checkout scm
-            // Checked out once here; every parallel branch below unstashes
-            // this instead of hitting GitHub again, so a wide build matrix
-            // costs one clone instead of one per branch.
-            stash name: 'src', useDefaultExcludes: false
-        }
+stage('SCM Checkout') {
+    checkout scm
+
+    stash name: 'src',
+          includes: '**/*',
+          excludes: '.git/**,.claude/**'
+}        
     }
 }
 
@@ -61,20 +70,34 @@ distributions.each { distro ->
         node {
             ws('branches/' + env.JOB_NAME.replace('/', '_') + '_' + distroCode + '_' + env.BUILD_NUMBER) {
             ansiColor('xterm') {
-                stage('Checkout ' + distroName) {
-                    sh 'sudo chown -R jenkins:jenkins . 2>/dev/null || true'
-                    // The first branch shares the SCM Checkout workspace and its read-only
-                    // .git packs cannot be overwritten by unstash. Empty the directory in
-                    // place (deleteDir() races with delayed unlink on NFS workspaces).
-                    sh 'find . -mindepth 1 -delete 2>/dev/null || true'
-                    unstash 'src'
-                    buildImage = docker.image(vendor + '/' + distro)
-                }
+
+stage('Checkout ' + distroName) {
+    sh 'sudo chown -R jenkins:jenkins . 2>/dev/null || true'
+    // The first branch shares the SCM Checkout workspace and its read-only
+    // .git packs cannot be overwritten by unstash. Empty the directory in
+    // place (deleteDir() races with delayed unlink on NFS workspaces).
+    sh 'find . -mindepth 1 -delete 2>/dev/null || true'
+    unstash 'src'
+
+    def imageName = vendor + '/' + distro
+    buildImage = docker.image(imageName)
+
+    def version = sh(
+        script: 'dpkg-parsechangelog --show-field Version',
+        returnStdout: true
+    ).trim()
+
+    buildVer = version + '.' + env.BUILD_NUMBER + '~' + distroCode
+}
+
+
                 stage('Build ' + distroName) {
                     buildImage.inside {
                         // Git operations run inside the container to avoid index.lock conflicts
                         // when multiple parallel branches share the same Jenkins agent node.
-                        sh 'git checkout debian/changelog'
+                        // The workspace is rebuilt from a stash, which carries no .git directory,
+                        // so this is a no-op there; never fail the build on it.
+                        sh 'git checkout debian/changelog 2>/dev/null || true'
                         def version = sh(
                             script: 'dpkg-parsechangelog --show-field Version',
                             returnStdout: true
@@ -90,6 +113,7 @@ distributions.each { distro ->
                         withEnv(["BUILDVER=${buildVer}"]) {
                             sh 'dch -b -v "$BUILDVER" "$BUILD_TAG"'
                         }
+                        sh ensureVitexBackports
                         sh 'sudo apt-get update --allow-releaseinfo-change'
                         sh 'sudo chown jenkins:jenkins ..'
                         sh 'sudo rm -rf debian/$(dpkg-parsechangelog --show-field Source)/ debian/.debhelper/ debian/tmp/'
@@ -119,6 +143,7 @@ distributions.each { distro ->
                         def debconf_debug = 0 //Set to "5" or "developer" to debug debconf
                         sh 'cd $WORKSPACE/dist/debian/ ; dpkg-scanpackages . /dev/null > Packages; gzip -9c Packages > Packages.gz; cd $WORKSPACE'
                         sh 'echo "deb [trusted=yes] file://///$WORKSPACE/dist/debian/ ./" | sudo tee /etc/apt/sources.list.d/local.list'
+                        sh ensureVitexBackports
                         sh 'sudo apt-get update --allow-releaseinfo-change'
                         sh 'echo "INSTALATION"'
 
